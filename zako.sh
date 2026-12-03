@@ -130,19 +130,38 @@ if [ "$STREAK" -ge 3 ] || [ "$SAME_AGAIN" -eq 1 ]; then
 fi
 ROAST_PITCH=$((BASE_PITCH + PITCH_DELTA))
 
-# Pick a varied opener that never repeats the previous roast's opening word
-OPENERS=("Haaaaah?!" "Ehhh~?" "Pfft—" "Oh, bravo~" "Wait..." "Seriously?" "Zaaaaako!" "Yikes!" "Oh, cute~")
-CANDIDATE_OPENERS=()
-for _op in "${OPENERS[@]}"; do
-    _prefix="${_op:0:4}"
-    if [ -z "$PREV_ROAST" ] || [[ "$PREV_ROAST" != "${_prefix}"* ]]; then
-        CANDIDATE_OPENERS+=("$_op")
-    fi
-done
-if [ ${#CANDIDATE_OPENERS[@]} -eq 0 ]; then
-    CANDIDATE_OPENERS=("${OPENERS[@]}")
+# Select category-matched non-repeating Opener & Closer from zako-dictionary.json (Instant-Fire 3-slot pipeline)
+DICTIONARY_FILE="${ZAKO_DICTIONARY:-$SCRIPT_DIR/zako-dictionary.json}"
+if [ "$EXIT_CODE" -eq 139 ] 2>/dev/null || [ "$EXIT_CODE" -eq 134 ] 2>/dev/null || [ "$STREAK" -ge 3 ] || [ "$SAME_AGAIN" -eq 1 ]; then
+    OPENER_CAT="shock"
+    CLOSER_CAT="savage"
+elif [ "$EXIT_CODE" -eq 127 ] 2>/dev/null || [ "$FAIL_CAT" = "cli" ] || [ "$FAIL_CAT" = "build" ]; then
+    OPENER_CAT="tease"
+    CLOSER_CAT="tease"
+else
+    OPENER_CAT="scorn"
+    CLOSER_CAT="smug"
 fi
-PICKED_OPENER="${CANDIDATE_OPENERS[RANDOM % ${#CANDIDATE_OPENERS[@]}]}"
+
+if [ -f "$DICTIONARY_FILE" ]; then
+    IFS=$'\t' read -r PICKED_OPENER PICKED_CLOSER < <(jq -r \
+      --arg ocat "$OPENER_CAT" \
+      --arg ccat "$CLOSER_CAT" \
+      --arg prev "$PREV_ROAST" \
+      --argjson r1 "$RANDOM" \
+      --argjson r2 "$RANDOM" \
+      '
+      def pick_pool($pool; $rnd):
+        (($pool // []) | map(select(. != "" and (($prev == "") or (((. [0:5]) as $p | ($prev | contains($p)) | not)))))) as $cand |
+        (if ($cand | length) > 0 then $cand else ($pool // []) end) as $use |
+        if ($use | length) > 0 then $use[$rnd % ($use | length)] else "" end;
+      (if (.openers[$ocat] | length) > 0 then .openers[$ocat] else ([.openers[]?] | add // []) end) as $opool |
+      (if (.closers[$ccat] | length) > 0 then .closers[$ccat] else ([.closers[]?] | add // []) end) as $cpool |
+      [pick_pool($opool; $r1), pick_pool($cpool; $r2)] | @tsv
+      ' "$DICTIONARY_FILE" 2>/dev/null || true)
+fi
+PICKED_OPENER="${PICKED_OPENER:-Haaaaah?!}"
+PICKED_CLOSER="${PICKED_CLOSER:-Pathethic~♡}"
 
 # Build rich, compact situational context line for the LLM
 CTX_NOTES=()
@@ -157,7 +176,7 @@ if [ ${#CTX_NOTES[@]} -gt 0 ]; then
 fi
 USER_MSG="Command: ${FAILED_CMD} | Outcome: ${FAIL_REASON}${CTX_STR}"
 if [ "$ZAKO_MODEL_SIZE" != "0.5b" ]; then
-    USER_MSG="${USER_MSG} | Start with: ${PICKED_OPENER}"
+    USER_MSG="${USER_MSG} | Reply with ONE short jab (<10 words) continuing '${PICKED_OPENER}' with NO opener, NO 'Zako', and NO '~♡'"
 fi
 
 # Configure tailored persona payload based on model capacity
@@ -250,11 +269,15 @@ if { [ "$ZAKO_VOICE" = "1" ] || [ "$ZAKO_VOICE" = "true" ]; } && curl -s --max-t
       --arg epoch "$NOW_EPOCH" \
       --arg streak "$STREAK" \
       --arg cmd "$CLEAN_CMD_META" \
+      --arg op "$PICKED_OPENER" \
+      --arg cl "$PICKED_CLOSER" \
       '{
         endpoint: $ep,
         payload: $pl,
         pitch: $pitch,
         timeout: $tout,
+        opener: $op,
+        closer: $cl,
         memory: (if $mem_on then {state_file: $sf, epoch: $epoch, streak: $streak, cmd: $cmd} else null end)
       }')
     curl -N -s --max-time 20 -X POST \
@@ -264,36 +287,48 @@ if { [ "$ZAKO_VOICE" = "1" ] || [ "$ZAKO_VOICE" = "true" ]; } && curl -s --max-t
     exit 0
 fi
 
-# Fallback / Text-only Path: stream tokens incrementally for instant CLI output
+# Fallback / Text-only Path: emit opener immediately (~15ms visual TTFA for >=1.5b) and stream clean middle body
 STREAM_PAYLOAD=$(jq -c '. + {stream: true}' <<< "$PAYLOAD")
-RESPONSE=""
+RAW_BODY=""
 PRINTED_HEADER=0
 while IFS= read -r token || [ -n "$token" ]; do
     [ -z "$token" ] && continue
-    RESPONSE="${RESPONSE}${token}"
+    RAW_BODY="${RAW_BODY}${token}"
     if [ "$PRINTED_HEADER" -eq 0 ]; then
-        printf "\033[1;35m🐟 : "
+        if [ "$ZAKO_MODEL_SIZE" != "0.5b" ]; then
+            printf "\033[1;35m🐟 : %s " "$PICKED_OPENER"
+        else
+            printf "\033[1;35m🐟 : "
+        fi
         PRINTED_HEADER=1
     fi
-    printf "%s" "$token"
-    if [[ "$RESPONSE" =~ ~♡[?!.]*$ ]]; then
+    if [ "$ZAKO_MODEL_SIZE" = "0.5b" ]; then
+        printf "%s" "$token"
+    fi
+    if [[ "$RAW_BODY" =~ ~♡[?!.]*$ ]]; then
         break
     fi
 done < <(curl -N -s --max-time "$ZAKO_TIMEOUT" -X POST "$ZAKO_ENDPOINT" \
     -H "Content-Type: application/json" \
     -d "$STREAM_PAYLOAD" 2>/dev/null | sed -un '/^data: {/s/^data: //p' | jq --unbuffered -r '(.choices[0].delta.content // .message.content // empty) | select(length > 0)' 2>/dev/null)
 
-if [ "$PRINTED_HEADER" -eq 1 ]; then
-    printf "\033[0m\n"
-fi
-
-if [ -n "$RESPONSE" ] && [ "$RESPONSE" != "null" ]; then
-    if [[ "$RESPONSE" == *"~♡"* ]]; then
-        RESPONSE=$(echo "$RESPONSE" | sed -E 's/(~♡[?!.]*).*/\1/' | head -n 1 | tr -d '\n\r')
+if [ -n "$RAW_BODY" ] && [ "$RAW_BODY" != "null" ]; then
+    if [ "$ZAKO_MODEL_SIZE" != "0.5b" ]; then
+        BODY_CLEAN=$(printf '%s' "${RAW_BODY%%~♡*}" | tr -d '\n\r' | sed -E 's/^([Hh]+a+h*[?!]+|[Ee]+h+[~?!]+|[Zz]+a+k+o+[~♡!?.]*|[Pp]fft([—–-]+|[[:space:]]+)|[Tt]ch([—–~]+|[[:space:]]+)|[Hh]m+p+h*([—–~]+|[[:space:]]+)|[Ww]ait\.{2,}|[Yy]ikes[!.]*|[Ss]eriously[?!]*|[Dd]ummy[~?!]*|[Ww]hat[?!]+|[Mm]y,[[:space:]]*my[~?!]*|[Tt]oo[[:space:]]+hard[~?!]*|[Ee]xcuse[[:space:]]+me[~?!]*|[Gg]ood[[:space:]]+grief[~!.]*|[Hh]ow[[:space:]]+tragic[~!.]*|[Ww]hoa[.…]*|[Hh]ehe[~!.]*|[Oo]opsie[~!.]*|[Aa]w+[~?!]*|[Rr]eally[[:space:]]+now[~?!]*|[Oo]h,[[:space:]]*(cute|bravo)[~!.]+)[[:space:]]*//; s/[[:space:],;:-]+[Zz]+a+k+o+[~♡!?.[:space:]]*$//; s/^[[:space:]]+|[[:space:]]+$//g')
+        [ -n "$BODY_CLEAN" ] && [[ "${BODY_CLEAN: -1}" != [.!?] ]] && BODY_CLEAN="${BODY_CLEAN}."
+        RESPONSE="${PICKED_OPENER} ${BODY_CLEAN} ${PICKED_CLOSER}"
+        [ "$PRINTED_HEADER" -eq 1 ] && printf "%s %s\033[0m\n" "$BODY_CLEAN" "$PICKED_CLOSER"
     else
-        CLEANED_RESP=$(echo "$RESPONSE" | grep -oE '^([^.!?]+[.!?]){1,2}' 2>/dev/null | head -n 1 | tr -d '\n\r')
-        RESPONSE="${CLEANED_RESP:-$RESPONSE}"
+        RESPONSE="$RAW_BODY"
+        if [[ "$RESPONSE" == *"~♡"* ]]; then
+            RESPONSE=$(echo "$RESPONSE" | sed -E 's/(~♡[?!.]*).*/\1/' | head -n 1 | tr -d '\n\r')
+        else
+            CLEANED_RESP=$(echo "$RESPONSE" | grep -oE '^([^.!?]+[.!?]){1,2}' 2>/dev/null | head -n 1 | tr -d '\n\r')
+            RESPONSE="${CLEANED_RESP:-$RESPONSE}"
+        fi
+        [ "$PRINTED_HEADER" -eq 1 ] && printf "\033[0m\n"
     fi
+
     if [ "$ZAKO_MEMORY" = "1" ]; then
         CLEAN_CMD=$(printf '%s' "$FAILED_CMD" | tr '\n\r' '  ')
         CLEAN_ROAST=$(printf '%s' "$RESPONSE" | tr '\n\r' '  ')
@@ -306,4 +341,6 @@ if [ -n "$RESPONSE" ] && [ "$RESPONSE" != "null" ]; then
             ( env ZAKO_RVC_PITCH="$ROAST_PITCH" "$VOICE_PYTHON" "$VOICE_PY" "$RESPONSE" >/dev/null 2>&1 ) &
         fi
     fi
+elif [ "$PRINTED_HEADER" -eq 1 ]; then
+    printf "\033[0m\n"
 fi

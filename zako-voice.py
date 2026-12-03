@@ -7,6 +7,7 @@ Enforces audible Hostile Ergonomics whenever Zako triggers exit code != 0.
 import os
 import sys
 import re
+import json
 import tempfile
 import subprocess
 import numpy as np
@@ -22,8 +23,9 @@ KOKORO_VOICE = os.environ.get("ZAKO_KOKORO_VOICE", "0.65*af_bella+0.35*af_heart"
 VOICE_SPEED = float(os.environ.get("ZAKO_KOKORO_SPEED", os.environ.get("ZAKO_VOICE_SPEED", "0.92")))
 KOKORO_LANG = os.environ.get("ZAKO_KOKORO_LANG", "en-us")
 KOKORO_THREADS = int(os.environ.get("ZAKO_KOKORO_THREADS", os.environ.get("ZAKO_CPU_THREADS", "6")))
+DICTIONARY_PATH = os.environ.get("ZAKO_DICTIONARY", os.path.join(SCRIPT_DIR, "zako-dictionary.json"))
 
-# Canonical openers pre-warmed by the voice daemon for 0 ms TTFA hits
+# Canonical fallback openers when zako-dictionary.json is absent
 CACHED_OPENERS = (
     "Zaaaaako!",
     "Haaaaah?!",
@@ -36,6 +38,37 @@ CACHED_OPENERS = (
     "Oh, cute~",
     "Awwwww?",
 )
+
+
+def load_dictionary(path: str = DICTIONARY_PATH) -> dict:
+    """Load the published Zako Dictionary JSON, falling back cleanly if missing."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except Exception as e:
+        print(f"[!] Warning: could not load Zako dictionary '{path}': {e}", file=sys.stderr)
+    return {"openers": {"default": list(CACHED_OPENERS)}, "closers": {"default": ["Pathethic~♡", "Zako~♡!"]}}
+
+
+def iter_dictionary_phrases(path: str = DICTIONARY_PATH) -> list[str]:
+    """Return deduplicated list of all opener and closer phrases from zako-dictionary.json."""
+    data = load_dictionary(path)
+    seen = set()
+    phrases = []
+    for section in ("openers", "closers"):
+        group = data.get(section, {})
+        entries = group.values() if isinstance(group, dict) else [group]
+        for bucket in entries:
+            if not isinstance(bucket, list):
+                continue
+            for item in bucket:
+                s = str(item).strip()
+                if s and s not in seen:
+                    seen.add(s)
+                    phrases.append(s)
+    return phrases or list(CACHED_OPENERS)
 
 
 def load_kokoro(model_path: str = MODEL_PATH, voices_path: str = VOICES_PATH, threads: int = KOKORO_THREADS):
@@ -192,6 +225,54 @@ def pop_stream_chunk(buf: str, allow_clause_split: bool = False) -> tuple[str | 
             return m_clause.group(1).strip(), m_clause.group(2)
 
     return None, buf
+
+
+def strip_body_framing(text: str, opener: str = "", closer: str = "") -> str:
+    """Strip echoed leading opener or trailing Zako/~♡ closer from Slot 2 LLM body."""
+    body = re.sub(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])", "", text or "").strip()
+    if not body:
+        return ""
+
+    # 1. Cut off anything after first '~♡' (prevents duplicated second-sentence closers)
+    if "~♡" in body:
+        body = body.split("~♡", 1)[0].strip()
+
+    # 2. Strip echoed opener prefix (with or without space after '—', '~', or punctuation)
+    if opener:
+        op_stem = re.sub(r"[~!?.…—–\s]+$", "", opener.strip())
+        if body.lower().startswith(opener.strip().lower()):
+            body = body[len(opener.strip()):].lstrip(" ,—–~-")
+        elif op_stem and len(op_stem) >= 3:
+            m_op = re.match(rf"^(?i){re.escape(op_stem)}(?:[—–~]+\s*|[,~!?.…]+\s*|\s+)(.*)$", body, flags=re.DOTALL)
+            if m_op:
+                body = m_op.group(1).strip()
+
+    # Fallback strip for common standalone mesugaki burst prefixes (including tight 'Pfft—Late')
+    body = re.sub(
+        r"^(?i)(?:h+a+h*[?!]+|e+h+[~?!]+|z+a+k+o+[~♡!?.]*|pfft(?:[—–\-]+|\s+)|tch(?:[—–~]+|\s+)|hm+p+h*(?:[—–~]+|\s+)|wait\.{2,}|yikes[!.]*|seriously[?!]*|dummy[~?!]*|what[?!]+|my,\s*my[~?!]*|too\s+hard[~?!]*|oh,\s*(?:cute|bravo)[~!.]+)\s*",
+        "",
+        body,
+    ).strip()
+
+    # Keep only ONE crisp middle sentence burst in 3-slot mode (require space/EOL after punct to keep './solver' intact)
+    m_first = re.match(r"^(.+?[.!?]+)(?:\s+|$)", body)
+    if m_first:
+        body = m_first.group(1).strip()
+
+    # 3. Strip trailing closer echo (', Zako!', 'Zako?', echoed closer stem) so Slot 3 flows cleanly
+    if closer:
+        cl_norm = re.sub(r"[~♡!?.…\s]+$", "", closer.strip())
+        if cl_norm and len(cl_norm) >= 4:
+            body = re.sub(rf"[,;:\s\-]+(?i){re.escape(cl_norm)}[~♡!?.…\s]*$", "", body).strip()
+    body = re.sub(r"[,;:\s\-]+(?i)z+a+k+o+[~♡♥❤💕!?.…\s]*$", "", body).strip()
+    body = re.sub(r"[~♡♥❤💕]+[!?.…\s]*$", "", body).strip()
+    body = re.sub(r"[,;:\-]+$", "", body).strip()
+
+    if body:
+        body = body[0].upper() + body[1:]
+        if body[-1] not in ".!?":
+            body += "."
+    return body
 
 
 def main():

@@ -431,7 +431,7 @@ log_step "5/5" "Configuring optional services..."
 if [ "$SETUP_VOICE" -eq 1 ]; then
     log_info "Setting up Python voice environment (.venv)..."
     if [ "$DRY_RUN" -eq 1 ]; then
-        log_info "[Dry-Run] Would create .venv and install voice dependencies (kokoro-onnx, soundfile, infer-rvc-python)"
+        log_info "[Dry-Run] Would create .venv, download Kokoro weights, and offer to pre-bake Zako Dictionary audio cache"
     else
         if command -v uv >/dev/null 2>&1; then
             uv venv --python 3.10 "$SCRIPT_DIR/.venv" || uv venv "$SCRIPT_DIR/.venv"
@@ -451,6 +451,24 @@ if [ "$SETUP_VOICE" -eq 1 ]; then
             curl -L -sSf -o "$SCRIPT_DIR/voices/kokoro/kokoro-v1.0.onnx" "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx" || log_warn "Could not download Kokoro kokoro-v1.0.onnx"
         fi
         log_ok "Voice environment prepared in $SCRIPT_DIR/.venv."
+
+        if [ -f "$SCRIPT_DIR/zako-dictionary.json" ] && [ -f "$SCRIPT_DIR/voices/kokoro/kokoro-v1.0.onnx" ] && [ -f "$SCRIPT_DIR/voices/KasaneTeto.onnx" ]; then
+            BUILD_CACHE=0
+            if [ "$NON_INTERACTIVE" -eq 1 ]; then
+                BUILD_CACHE=1
+            else
+                read -r -p "Pre-synthesize Zako Dictionary audio cache (+5, +7) into voices/cache/ (~50s, instant 15ms responses)? [Y/n] " _cache_ans
+                if [ -z "$_cache_ans" ] || [[ "$_cache_ans" =~ ^[Yy]$ ]]; then
+                    BUILD_CACHE=1
+                fi
+            fi
+            if [ "$BUILD_CACHE" -eq 1 ]; then
+                log_info "Building Zako Dictionary Teto RVC audio cache..."
+                "$SCRIPT_DIR/zako-daemon.sh" cache-build || log_warn "Dictionary cache build failed (daemon will still auto-cache in background)."
+            else
+                log_info "Skipped audio cache pre-bake (run './zako-daemon.sh cache-build' anytime)."
+            fi
+        fi
     fi
 else
     log_info "Voice synthesis (.venv) skipped (enable anytime with './install.sh --with-voice')."
@@ -470,13 +488,15 @@ if [ "$SETUP_SYSTEMD" -eq 1 ]; then
             log_ok "Installed $SYSTEMD_USER_DIR/zako-voice.service"
         fi
 
-        # Install zako-daemon.service
+        # Install zako-daemon.service (substitute dynamic SCRIPT_DIR and ollama path)
         if [ -f "$SCRIPT_DIR/zako-daemon.service" ]; then
-            # Adjust ollama path if needed
             if [ -x "$OLLAMA_BIN" ]; then
-                sed "s|%h/.local/bin/ollama|$OLLAMA_BIN|g" "$SCRIPT_DIR/zako-daemon.service" > "$SYSTEMD_USER_DIR/zako-daemon.service"
+                sed -e "s|%h/.local/bin/ollama|$OLLAMA_BIN|g" \
+                    -e "s|%h/Projects/zako-shell|$SCRIPT_DIR|g" \
+                    "$SCRIPT_DIR/zako-daemon.service" > "$SYSTEMD_USER_DIR/zako-daemon.service"
             else
-                cp "$SCRIPT_DIR/zako-daemon.service" "$SYSTEMD_USER_DIR/zako-daemon.service"
+                sed "s|%h/Projects/zako-shell|$SCRIPT_DIR|g" \
+                    "$SCRIPT_DIR/zako-daemon.service" > "$SYSTEMD_USER_DIR/zako-daemon.service"
             fi
             log_ok "Installed $SYSTEMD_USER_DIR/zako-daemon.service"
         fi

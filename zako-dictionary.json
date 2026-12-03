@@ -1,0 +1,66 @@
+{
+  "openers": {
+    "shock": [
+      "Haaaaah?!",
+      "What?!",
+      "Seriously?!",
+      "Yikes!",
+      "Wait what?!",
+      "Whoa...",
+      "Dummy~?!",
+      "Excuse me~?"
+    ],
+    "tease": [
+      "Ehhh~?",
+      "Pfft—",
+      "Oh, cute~",
+      "Hehe~",
+      "Awwwww?",
+      "Wait...",
+      "Really now~?",
+      "Oopsie~"
+    ],
+    "scorn": [
+      "Zaaaaako!",
+      "My, my~?",
+      "Oh, bravo~",
+      "Too hard~?",
+      "Good grief~",
+      "Tch~",
+      "Hmph~",
+      "How tragic~"
+    ]
+  },
+  "closers": {
+    "savage": [
+      "Pathethic~♡",
+      "Hopeless, Zako~♡!",
+      "Total disaster, Zako~♡!",
+      "Beyond saving, Zako~♡!",
+      "Embarrassing, Zako~♡!",
+      "Absolute Zako~♡!",
+      "Skill issue, Zako~♡!",
+      "Pure tragedy, Zako~♡!"
+    ],
+    "tease": [
+      "Zako~♡!",
+      "Zako~♡?",
+      "Too slow, Zako~♡!",
+      "Nice try, Zako~♡!",
+      "Tiny brain, Zako~♡?",
+      "So helpless, Zako~♡?",
+      "Try harder, Zako~♡!",
+      "Clumsy Zako~♡~"
+    ],
+    "smug": [
+      "How sad, Zako~♡!",
+      "Cry about it, Zako~♡!",
+      "Sucks to suck, Zako~♡!",
+      "Never change, Zako~♡~",
+      "Pure comedy, Zako~♡!",
+      "Zero shame, Zako~♡?",
+      "What a clown, Zako~♡!",
+      "Better luck never, Zako~♡!"
+    ]
+  }
+}

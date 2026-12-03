@@ -162,10 +162,10 @@ Tune your abuse parameters using environment variables in your shell profile (`~
 | `ZAKO_TIMEOUT` | `5.0` | Max seconds before giving up (prevents prompt lags) |
 | `ZAKO_BACKEND` | `ollama` | Backend engine (`ollama` or `llama.cpp`) |
 | `ZAKO_VOICE` | `0` | Enable audible Hostile Ergonomics (`1` = enabled) |
-| `ZAKO_VOICE_SPEED` | `1.0` | Speech playback rate multiplier |
+| `ZAKO_VOICE_SPEED` | `0.92` | Kokoro speech playback rate multiplier |
 | `ZAKO_RVC` | `1` | Enable RVC voice conversion (`KasaneTeto.onnx`) |
-| `ZAKO_RVC_PITCH` | `5` | Semitones to shift pitch (default `+5` for certified Teto attitude) |
-| `ZAKO_INDEX_RATE` | `0.75` | Teto timbre retrieval strength, 0-1 (higher = more Teto, lower = clearer words) |
+| `ZAKO_RVC_PITCH` | `5` | Semitones to shift pitch (default `+5`, dynamically scales to `+4`/`+7` on crashes & streaks) |
+| `ZAKO_INDEX_RATE` | `0.65` | Teto timbre retrieval strength, 0-1 (higher = more Teto, lower = clearer words) |
 | `ZAKO_RVC_METHOD` | `rmvpe` | Pitch extraction algorithm (default `rmvpe` for studio quality; `pm` for ultra-fast) |
 
 ---
@@ -175,6 +175,7 @@ Tune your abuse parameters using environment variables in your shell profile (`~
 Want an AI brat to actually **verbally roast and giggle at you through your speakers or Bluetooth headphones** every time you fail a command? 📢♡
 
 - **The Voice**: 🥖 **Kasane Teto** (重音テト) — 100% offline **Kokoro-82M** (`0.65*af_bella+0.35*af_heart @ 0.92x`) + ONNX Runtime (`KasaneTeto.onnx`, `pitch +5`, `index_rate=0.65`). Custom-trained from original UTAU datasets by **[@SinsuSquid](https://github.com/SinsuSquid)** — available on [Hugging Face (`SinsuSquid/Kasane-Teto-UTAU-RVC-v2`)](https://huggingface.co/SinsuSquid/Kasane-Teto-UTAU-RVC-v2)! Peak drill-haired chimera tsundere snark!
+- **3-Slot Instant-Fire Pipeline (`~40–60 ms` TTFA)**: [zako-dictionary.json](zako-dictionary.json) provides 48 categorized Opener and Closer bursts pre-baked into `voices/cache/`. On every failure, Slot 1 (`Opener`) fires immediately in ~45ms while Ollama generates Slot 2 (bridged via frozen KV-cache prefix) concurrently, followed by a `0 ms` cached Slot 3 (`Closer`)!
 - **Zero-Latency Prosody**: Sentence chunking + IPA-calibrated acoustic sanitization cleans raw tropes (`Hah?!`, `Eh?`, `Aw?`, and `Zaaaaako` ➔ `Zako`) and streams audio without blocking your prompt.
 
 ### 1. Setup Voice Environment:
@@ -191,6 +192,9 @@ curl -L -o voices/kokoro/kokoro-v1.0.onnx "https://github.com/thewh1teagle/kokor
 # Download Kasane Teto model and retrieval index directly from Hugging Face:
 curl -L -o voices/KasaneTeto.onnx "https://huggingface.co/SinsuSquid/Kasane-Teto-UTAU-RVC-v2/resolve/main/KasaneTeto.onnx"
 curl -L -o voices/KasaneTeto.index "https://huggingface.co/SinsuSquid/Kasane-Teto-UTAU-RVC-v2/resolve/main/KasaneTeto.index"
+
+# Pre-bake Zako Dictionary audio cache (+5, +7) into voices/cache/ for ~40ms instant playback:
+./zako-daemon.sh cache-build
 ```
 
 ### 2. Enable in Shell:
@@ -215,7 +219,7 @@ To eliminate model cold-start delays, manage the voice daemon via `zako-daemon.s
 # Stop voice daemon:
 ./zako-daemon.sh voice-stop
 ```
-*(If the voice daemon is running, `zako.sh` dispatches audio to it in **18ms**; if stopped, it falls back seamlessly to direct background script invocation!)*
+*(When `zako-daemon` + `zako-voice` are running, `zako.sh` streams via `/roast` with a frozen Ollama KV-cache prefix and pre-baked `voices/cache/` clips for **~40–60 ms Time-to-First-Audio**; if stopped, it falls back seamlessly to direct background playback!)*
 
 ### 4. Running as Systemd User Services (Auto-Start on Boot):
 Run both Ollama and the Voice Daemon as persistent user services (`~/.config/systemd/user/`):

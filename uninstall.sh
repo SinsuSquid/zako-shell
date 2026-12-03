@@ -226,14 +226,14 @@ for rf in "${RUNTIME_FILES[@]}"; do
     fi
 done
 
-# Clean any ephemeral wav files in /tmp created by zako-voice
+# Clean any ephemeral wav files and rolling streak state files in /tmp
 if [ "$DRY_RUN" -eq 1 ]; then
-    wav_count=$(find /tmp -maxdepth 1 -name "zako_voice_*.wav" 2>/dev/null | wc -l)
+    wav_count=$(find /tmp -maxdepth 1 \( -name "zako_voice_*.wav" -o -name ".zako_state_*" \) 2>/dev/null | wc -l)
     if [ "$wav_count" -gt 0 ]; then
-        log_info "[Dry-Run] Would clean $wav_count temporary audio file(s) in /tmp"
+        log_info "[Dry-Run] Would clean $wav_count temporary audio / state file(s) in /tmp"
     fi
 else
-    find /tmp -maxdepth 1 -name "zako_voice_*.wav" -delete 2>/dev/null || true
+    find /tmp -maxdepth 1 \( -name "zako_voice_*.wav" -o -name ".zako_state_*" \) -delete 2>/dev/null || true
 fi
 log_ok "Runtime and daemon processes cleaned."
 
@@ -475,9 +475,16 @@ if [ -d "$SCRIPT_DIR/.venv" ]; then
     if [ "$remove_venv" -eq 1 ]; then
         if [ "$DRY_RUN" -eq 1 ]; then
             log_info "[Dry-Run] Would delete directory: $SCRIPT_DIR/.venv"
+            if [ -d "$SCRIPT_DIR/voices/cache" ]; then
+                log_info "[Dry-Run] Would delete pre-baked audio cache: $SCRIPT_DIR/voices/cache"
+            fi
         else
             rm -rf "$SCRIPT_DIR/.venv"
             log_ok "Deleted $SCRIPT_DIR/.venv"
+            if [ -d "$SCRIPT_DIR/voices/cache" ]; then
+                rm -rf "$SCRIPT_DIR/voices/cache"
+                log_ok "Deleted $SCRIPT_DIR/voices/cache"
+            fi
         fi
     else
         log_info "Retained .venv."

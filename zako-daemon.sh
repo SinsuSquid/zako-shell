@@ -358,21 +358,24 @@ while [ $# -gt 0 ]; do
             ;;
         --pitch=*)
             RVC_PITCH="${1#*=}"
-            CUSTOM_PITCH=1
             ;;
         --pitch)
             shift
             RVC_PITCH="$1"
-            CUSTOM_PITCH=1
+            ;;
+        --pitches=*)
+            CACHE_PITCHES="${1#*=}"
+            ;;
+        --pitches)
+            shift
+            CACHE_PITCHES="$1"
             ;;
         --index-rate=*)
             INDEX_RATE="${1#*=}"
-            CUSTOM_PITCH=1
             ;;
         --index-rate)
             shift
             INDEX_RATE="$1"
-            CUSTOM_PITCH=1
             ;;
         *)
             ;;
@@ -414,11 +417,21 @@ case "$ACTION" in
     warmup)
         warmup_daemon
         ;;
+    cache-build)
+        CACHE_PITCHES="${CACHE_PITCHES:-${ZAKO_CACHE_PITCHES:-5,7}}"
+        if [ -x "$SCRIPT_DIR/.venv/bin/python" ]; then
+            VPY="$SCRIPT_DIR/.venv/bin/python"
+        else
+            VPY=$(detect_voice_python)
+        fi
+        env PYTHONUNBUFFERED=1 ZAKO_RVC="${ZAKO_RVC:-1}" ZAKO_RVC_PITCH="$RVC_PITCH" ZAKO_INDEX_RATE="$INDEX_RATE" ZAKO_RVC_METHOD="$RVC_METHOD" \
+            "$VPY" -u "$SCRIPT_DIR/zako-voice-daemon.py" --build-cache "--pitches=$CACHE_PITCHES"
+        ;;
     run)
         run_foreground
         ;;
     *)
-        echo "Usage: $0 {start|stop|restart|status|warmup|voice-start|voice-stop|voice-status|voice-restart|run} [--voice] [--rvc] [--pitch=<n>] [--index-rate=<0-1>] [--method=pm|rmvpe|harvest]"
+        echo "Usage: $0 {start|stop|restart|status|warmup|cache-build|voice-start|voice-stop|voice-status|voice-restart|run} [--voice] [--rvc] [--pitch=<n>] [--index-rate=<0-1>] [--method=pm|rmvpe|harvest]"
         echo "Options:"
         echo "  --voice, --with-voice         Start persistent voice daemon alongside LLM backend"
         echo "  --rvc                         Enable RVC voice conversion (Kasane Teto)"

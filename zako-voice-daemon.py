@@ -19,6 +19,7 @@ import time
 import io
 import queue
 import re
+import hashlib
 import tempfile
 import subprocess
 import threading
@@ -69,6 +70,7 @@ KOKORO_LANG = os.environ.get("ZAKO_KOKORO_LANG", "en-us")
 TETO_ONNX_PATH = os.environ.get("ZAKO_TETO_MODEL", os.path.join(SCRIPT_DIR, "voices", "KasaneTeto.onnx"))
 TETO_INDEX_PATH = os.environ.get("ZAKO_TETO_INDEX", os.path.join(SCRIPT_DIR, "voices", "KasaneTeto.index"))
 RMVPE_PATH = os.environ.get("ZAKO_RMVPE_PATH", os.path.join(SCRIPT_DIR, "rmvpe.pt"))
+DISK_CACHE_DIR = os.environ.get("ZAKO_CACHE_DIR", os.path.join(SCRIPT_DIR, "voices", "cache"))
 
 # RVC Parameters (Default: +5 pitch, rmvpe method)
 RVC_PITCH = int(os.environ.get("ZAKO_RVC_PITCH", "5"))
@@ -77,7 +79,7 @@ INDEX_RATE = float(os.environ.get("ZAKO_INDEX_RATE", "0.65"))
 CPU_THREADS = int(os.environ.get("ZAKO_CPU_THREADS", "6"))
 KOKORO_THREADS = int(os.environ.get("ZAKO_KOKORO_THREADS", str(CPU_THREADS)))
 RVC_TPAD_MS = int(os.environ.get("ZAKO_RVC_TPAD_MS", "200"))
-MAX_CHUNK_CACHE = int(os.environ.get("ZAKO_CHUNK_CACHE_MAX", "64"))
+MAX_CHUNK_CACHE = int(os.environ.get("ZAKO_CHUNK_CACHE_MAX", "256"))
 
 
 class DirectOnnxNetG:
@@ -99,7 +101,7 @@ class DirectOnnxNetG:
 
 
 class VoiceServer:
-    def __init__(self):
+    def __init__(self, start_worker: bool = True, prewarm: bool = True):
         self.kokoro = None
         self.kokoro_voice = None
         self.signal = None
@@ -113,10 +115,15 @@ class VoiceServer:
         self.cache_lock = threading.Lock()
         self.chunk_cache: OrderedDict[tuple[str, int, float], tuple[np.ndarray, int]] = OrderedDict()
         self.play_queue = queue.Queue()
-        self.player_thread = threading.Thread(target=self._playback_worker, daemon=True)
-        self.player_thread.start()
+        if start_worker:
+            self.player_thread = threading.Thread(target=self._playback_worker, daemon=True)
+            self.player_thread.start()
         self._init_engine()
-        threading.Thread(target=self._prewarm_openers, daemon=True).start()
+        loaded = self._preload_disk_cache()
+        if loaded:
+            print(f"  ✓ Loaded {loaded} pre-baked Zako Dictionary clips from '{DISK_CACHE_DIR}' in <0.1s! 📖")
+        if prewarm:
+            threading.Thread(target=self._prewarm_openers, daemon=True).start()
 
     def _playback_worker(self):
         """Asynchronous playback thread: keeps speakers pumping while next chunks convert!"""
@@ -311,12 +318,110 @@ class VoiceServer:
             print(f"[!] Offline Kokoro-82M synthesis failed: {e}")
             return None
 
+    def _disk_cache_path(self, speech_chunk: str, pitch_shift: int, index_rate: float) -> str:
+        """Deterministic disk cache path keyed by text and full TTS+RVC synthesis settings."""
+        sig = {
+            "text": speech_chunk,
+            "voice": KOKORO_VOICE,
+            "speed": round(KOKORO_SPEED, 3),
+            "lang": KOKORO_LANG,
+            "rvc": self.net_g is not None,
+            "model": os.path.basename(TETO_ONNX_PATH) if self.net_g is not None else "",
+            "pitch": int(pitch_shift),
+            "index": round(float(index_rate), 3),
+            "method": RVC_METHOD,
+            "tpad_ms": RVC_TPAD_MS,
+        }
+        digest = hashlib.sha256(json.dumps(sig, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        return os.path.join(DISK_CACHE_DIR, f"{digest}.wav")
+
+    def _load_disk_clip(self, speech_chunk: str, pitch_shift: int, index_rate: float) -> Optional[tuple[np.ndarray, int]]:
+        path = self._disk_cache_path(speech_chunk, pitch_shift, index_rate)
+        if not os.path.isfile(path):
+            return None
+        try:
+            samples, sr = sf.read(path, dtype="float32")
+            return np.asarray(samples, dtype=np.float32), int(sr)
+        except Exception:
+            return None
+
+    def _save_disk_clip(self, speech_chunk: str, pitch_shift: int, index_rate: float, samples: np.ndarray, sr: int):
+        path = self._disk_cache_path(speech_chunk, pitch_shift, index_rate)
+        try:
+            os.makedirs(DISK_CACHE_DIR, exist_ok=True)
+            tmp_path = f"{path}.{threading.get_ident()}.tmp.wav"
+            sf.write(tmp_path, np.asarray(samples, dtype=np.float32), int(sr))
+            os.replace(tmp_path, path)
+        except Exception:
+            pass
+
+    def _put_mem_cache(self, key: tuple[str, int, float], samples: np.ndarray, sr: int):
+        with self.cache_lock:
+            self.chunk_cache[key] = (samples, sr)
+            self.chunk_cache.move_to_end(key)
+            while len(self.chunk_cache) > MAX_CHUNK_CACHE:
+                self.chunk_cache.popitem(last=False)
+
+    def _preload_disk_cache(self) -> int:
+        """Load pre-rendered Zako Dictionary audio clips from disk into RAM."""
+        if not os.path.isdir(DISK_CACHE_DIR):
+            return 0
+        count = 0
+        pitches = sorted({4, 5, 7, RVC_PITCH})
+        for phrase in zako_voice.iter_dictionary_phrases():
+            speech_chunk = zako_voice.clean_text_for_speech(phrase, backend="kokoro")
+            if not speech_chunk:
+                continue
+            for p in pitches:
+                key = (speech_chunk, int(p), round(INDEX_RATE, 3))
+                clip = self._load_disk_clip(speech_chunk, p, INDEX_RATE)
+                if clip is not None:
+                    self._put_mem_cache(key, clip[0], clip[1])
+                    count += 1
+        return count
+
+    def build_dictionary_cache(self, pitches: tuple[int, ...] = (5, 7)) -> tuple[int, int]:
+        """Pre-render all Zako Dictionary entries to persistent disk cache for requested pitches."""
+        phrases = zako_voice.iter_dictionary_phrases()
+        built = 0
+        skipped = 0
+        total = len(phrases) * len(pitches)
+        done = 0
+        for p in pitches:
+            for phrase in phrases:
+                done += 1
+                speech_chunk = zako_voice.clean_text_for_speech(phrase, backend="kokoro")
+                if not speech_chunk:
+                    continue
+                if os.path.isfile(self._disk_cache_path(speech_chunk, p, INDEX_RATE)):
+                    skipped += 1
+                    continue
+                samples, sr = self._synthesize_chunk(speech_chunk, pitch_shift=p, index_rate=INDEX_RATE, persist_disk=True)
+                if samples is not None:
+                    built += 1
+                print(f"  [{done}/{total}] Cached '{phrase}' (pitch=+{p}) 🥖")
+
+        # Prune stale disk cache files removed from zako-dictionary.json
+        valid_files = {
+            os.path.basename(self._disk_cache_path(zako_voice.clean_text_for_speech(ph, backend="kokoro"), pp, INDEX_RATE))
+            for ph in phrases
+            for pp in set(pitches) | {4, RVC_PITCH}
+        }
+        if os.path.isdir(DISK_CACHE_DIR):
+            for fname in os.listdir(DISK_CACHE_DIR):
+                if fname.endswith(".wav") and fname not in valid_files:
+                    try:
+                        os.remove(os.path.join(DISK_CACHE_DIR, fname))
+                    except Exception:
+                        pass
+        return built, skipped
+
     def _prewarm_openers(self):
-        """Asynchronously cache signature openers so Chunk 1 playback starts in 0 ms."""
+        """Asynchronously warm any uncached dictionary entries for default pitch in background."""
         if self.kokoro is None:
             return
         time.sleep(0.05)
-        for phrase in zako_voice.CACHED_OPENERS:
+        for phrase in zako_voice.iter_dictionary_phrases():
             speech_chunk = zako_voice.clean_text_for_speech(phrase, backend="kokoro")
             if not speech_chunk:
                 continue
@@ -326,12 +431,18 @@ class VoiceServer:
                     continue
             with self.lock:
                 try:
-                    self._synthesize_chunk(speech_chunk, pitch_shift=RVC_PITCH, index_rate=INDEX_RATE)
+                    self._synthesize_chunk(speech_chunk, pitch_shift=RVC_PITCH, index_rate=INDEX_RATE, persist_disk=True)
                 except Exception:
                     pass
             time.sleep(0.02)
 
-    def _synthesize_chunk(self, speech_chunk: str, pitch_shift: int, index_rate: float) -> tuple[Optional[np.ndarray], int]:
+    def _synthesize_chunk(
+        self,
+        speech_chunk: str,
+        pitch_shift: int,
+        index_rate: float,
+        persist_disk: bool = False,
+    ) -> tuple[Optional[np.ndarray], int]:
         """Synthesize (or load cached) audio samples for one normalized speech chunk."""
         key = (speech_chunk, int(pitch_shift), round(float(index_rate), 3))
         with self.cache_lock:
@@ -339,6 +450,11 @@ class VoiceServer:
             if cached is not None:
                 self.chunk_cache.move_to_end(key)
                 return cached
+
+        disk_clip = self._load_disk_clip(speech_chunk, pitch_shift, index_rate)
+        if disk_clip is not None:
+            self._put_mem_cache(key, disk_clip[0], disk_clip[1])
+            return disk_clip
 
         audio_16k = self._synthesize_kokoro(speech_chunk)
         if audio_16k is None or len(audio_16k) == 0:
@@ -351,13 +467,11 @@ class VoiceServer:
             samples = audio_16k
             sr = 16000
 
-        # Auto-cache short openers & interjections (covers dynamic pitch shifts like +4/+7 lazily)
-        if len(speech_chunk.split()) <= 3 and len(speech_chunk) <= 28:
-            with self.cache_lock:
-                self.chunk_cache[key] = (samples, sr)
-                self.chunk_cache.move_to_end(key)
-                while len(self.chunk_cache) > MAX_CHUNK_CACHE:
-                    self.chunk_cache.popitem(last=False)
+        # Persist short dictionary/preset clips (including lazy +4 hits) to RAM & disk
+        is_short = len(speech_chunk.split()) <= 5 and len(speech_chunk) <= 42
+        if persist_disk or is_short:
+            self._put_mem_cache(key, samples, sr)
+            self._save_disk_clip(speech_chunk, pitch_shift, index_rate, samples, sr)
 
         return samples, sr
 
@@ -429,21 +543,7 @@ class VoiceServer:
             # Wait for all audio in the conveyor belt to finish playing
             self.play_queue.join()
 
-    def roast_stream(
-        self,
-        llm_url: str,
-        llm_payload: dict,
-        pitch_shift: Optional[int] = None,
-        index_rate: Optional[float] = None,
-        timeout: float = 8.0,
-        memory_meta: Optional[dict] = None,
-        on_start=None,
-        on_chunk_play=None,
-    ) -> bool:
-        """Stream LLM tokens directly into the chunked TTS+RVC conveyor belt for minimal TTFA."""
-        eff_pitch = pitch_shift if pitch_shift is not None else RVC_PITCH
-        eff_index = index_rate if index_rate is not None else INDEX_RATE
-
+    def _open_llm_stream(self, llm_url: str, llm_payload: dict, timeout: float):
         parsed = urlparse(llm_url)
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -467,54 +567,143 @@ class VoiceServer:
                 conn.close()
             except Exception:
                 pass
-            return False
-
+            return None, None
         if resp.status != 200:
             try:
                 resp.read()
             except Exception:
                 pass
             conn.close()
+            return None, None
+        return conn, resp
+
+    def _iter_sse_deltas(self, resp):
+        """Yield streamed token strings from an OpenAI or Ollama SSE/NDJSON response."""
+        while True:
+            line_b = resp.fp.readline()
+            if not line_b:
+                break
+            line = line_b.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            if line.startswith("data:"):
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(data_str)
+                except Exception:
+                    continue
+                choices = obj.get("choices") or []
+                if choices:
+                    delta = choices[0].get("delta", {}).get("content") or choices[0].get("message", {}).get("content") or ""
+                    finish = choices[0].get("finish_reason")
+                else:
+                    delta = obj.get("message", {}).get("content") or ""
+                    finish = "stop" if obj.get("done") else None
+            else:
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                delta = obj.get("message", {}).get("content") or ""
+                finish = "stop" if obj.get("done") else None
+            yield delta, finish
+
+    def roast_stream(
+        self,
+        llm_url: str,
+        llm_payload: dict,
+        pitch_shift: Optional[int] = None,
+        index_rate: Optional[float] = None,
+        timeout: float = 8.0,
+        memory_meta: Optional[dict] = None,
+        opener: str = "",
+        closer: str = "",
+        on_start=None,
+        on_chunk_play=None,
+    ) -> bool:
+        """Stream LLM tokens into TTS+RVC, firing pre-cached Slot 1+3 in 3-slot mode for ~15ms TTFA."""
+        eff_pitch = pitch_shift if pitch_shift is not None else RVC_PITCH
+        eff_index = index_rate if index_rate is not None else INDEX_RATE
+
+        # Instant-Fire 3-Slot mode: fire cached Opener (~15ms) concurrently with LLM Body generation
+        if opener and closer:
+            raw_parts: list[str] = []
+            llm_done = threading.Event()
+
+            def _fetch_body():
+                conn, resp = self._open_llm_stream(llm_url, llm_payload, timeout)
+                if resp is None:
+                    llm_done.set()
+                    return
+                raw_acc = ""
+                try:
+                    for delta, finish in self._iter_sse_deltas(resp):
+                        if delta:
+                            if "\n" in delta:
+                                piece = delta.split("\n", 1)[0]
+                                raw_acc += piece
+                                raw_parts.append(piece)
+                                break
+                            raw_acc += delta
+                            raw_parts.append(delta)
+                            if "~♡" in raw_acc:
+                                break
+                            # Stop right after one complete non-opener sentence in 3-slot mode
+                            if raw_acc.rstrip()[-1:] in ".!?" and len(raw_acc) > len(opener) + 12:
+                                candidate = zako_voice.strip_body_framing(raw_acc, opener=opener, closer=closer)
+                                if len(candidate.split()) >= 3:
+                                    break
+                        if finish:
+                            break
+                except Exception as e:
+                    print(f"[!] 3-slot LLM stream notice: {e}")
+                finally:
+                    llm_done.set()
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_fetch_body, daemon=True).start()
+            with self.lock:
+                if on_start:
+                    try:
+                        on_start()
+                    except Exception:
+                        pass
+                # Slot 1: cached Opener plays in ~15ms while Ollama runs in parallel!
+                self._enqueue_chunk(opener, eff_pitch, eff_index, on_chunk_play=on_chunk_play)
+
+                llm_done.wait(timeout=timeout + 2.0)
+                body_text = zako_voice.strip_body_framing("".join(raw_parts), opener=opener, closer=closer)
+                if body_text:
+                    # Slot 2: context-specific body synthesized while Opener plays
+                    self._enqueue_chunk(body_text, eff_pitch, eff_index, on_chunk_play=on_chunk_play)
+                # Slot 3: cached Closer plays at 0 ms after Body
+                self._enqueue_chunk(closer, eff_pitch, eff_index, on_chunk_play=on_chunk_play)
+                self.play_queue.join()
+
+            full_roast = " ".join(p for p in (opener, body_text, closer) if p)
+            if body_text:
+                self._save_roast_state(memory_meta, full_roast)
+            return True
+
+        # Standard streaming mode when no pre-picked 3-slot framing was requested
+        conn, resp = self._open_llm_stream(llm_url, llm_payload, timeout)
+        if resp is None:
             return False
 
         chunk_q: queue.Queue = queue.Queue()
-        raw_parts: list[str] = []
+        raw_parts = []
 
         def _sse_reader():
             buf = ""
             emitted_chunks: list[str] = []
             raw_acc = ""
             try:
-                while True:
-                    line_b = resp.fp.readline()
-                    if not line_b:
-                        break
-                    line = line_b.decode("utf-8", errors="replace").strip()
-                    if not line:
-                        continue
-                    if line.startswith("data:"):
-                        data_str = line[5:].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            obj = json.loads(data_str)
-                        except Exception:
-                            continue
-                        choices = obj.get("choices") or []
-                        if choices:
-                            delta = choices[0].get("delta", {}).get("content") or choices[0].get("message", {}).get("content") or ""
-                            finish = choices[0].get("finish_reason")
-                        else:
-                            delta = obj.get("message", {}).get("content") or ""
-                            finish = "stop" if obj.get("done") else None
-                    else:
-                        try:
-                            obj = json.loads(line)
-                        except Exception:
-                            continue
-                        delta = obj.get("message", {}).get("content") or ""
-                        finish = "stop" if obj.get("done") else None
-
+                for delta, finish in self._iter_sse_deltas(resp):
                     if delta:
                         if "\n" in delta:
                             delta = delta.split("\n", 1)[0]
@@ -526,7 +715,6 @@ class VoiceServer:
                         buf += delta
                         raw_parts.append(delta)
 
-                        # Stop early if model babbles past ~♡ punctuation or >2 sentences
                         if re.search(r"~♡[?!.]*[^\s?!.]", raw_acc):
                             break
                         finished_sents = re.findall(r"[^.!?]+[.!?]+(?=\s|$)", raw_acc)
@@ -539,7 +727,6 @@ class VoiceServer:
                                 break
                             chunk_q.put(flushed)
                             emitted_chunks.append(flushed)
-
                     if finish:
                         break
             except Exception as e:
@@ -648,6 +835,8 @@ class VoiceHTTPHandler(BaseHTTPRequestHandler):
             llm_payload = req_data.get("payload")
             timeout = float(req_data.get("timeout", 8.0))
             memory_meta = req_data.get("memory")
+            opener = str(req_data.get("opener", "") or "").strip()
+            closer = str(req_data.get("closer", "") or "").strip()
 
             if not isinstance(llm_payload, dict):
                 self.send_response(400)
@@ -674,6 +863,8 @@ class VoiceHTTPHandler(BaseHTTPRequestHandler):
                 index_rate=float(index_override) if index_override is not None else None,
                 timeout=timeout,
                 memory_meta=memory_meta,
+                opener=opener,
+                closer=closer,
                 on_start=on_start,
                 on_chunk_play=self._emit_karaoke_chunk,
             )
@@ -754,6 +945,21 @@ class VoiceHTTPHandler(BaseHTTPRequestHandler):
 
 def main():
     global voice_server
+    if "--build-cache" in sys.argv:
+        pitches = (5, 7)
+        for arg in sys.argv[1:]:
+            if arg.startswith("--pitches="):
+                try:
+                    pitches = tuple(int(x.strip()) for x in arg.split("=", 1)[1].split(",") if x.strip())
+                except Exception:
+                    pass
+        print(f"[*] Building Zako Dictionary audio cache into '{DISK_CACHE_DIR}' for pitches {pitches}...")
+        srv = VoiceServer(start_worker=False, prewarm=False)
+        t0 = time.time()
+        built, skipped = srv.build_dictionary_cache(pitches=pitches)
+        print(f"[*] Zako Dictionary cache ready in {time.time() - t0:.1f}s (synthesized={built}, already_cached={skipped})! 📖✨")
+        return
+
     voice_server = VoiceServer()
     server = ThreadingHTTPServer((HOST, PORT), VoiceHTTPHandler)
     server.daemon_threads = True

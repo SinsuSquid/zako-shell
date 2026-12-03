@@ -204,46 +204,25 @@ PHILOSOPHY FROM 'ON MESUGAKI':
         MAX_TOKENS=48
     fi
 
-    # Diverse 14-item few-shot bank: pick 1 category-matched + 3 rotated diverse shots (half the tokens, 4x the wit!)
+    # Static 4-shot cross-domain bank keeps Ollama's KV-cache prefix frozen (~250ms prompt eval vs ~1500ms rotating)
     MESSAGES_JSON=$(jq -n \
       --arg sys "$SYSTEM_PROMPT" \
       --arg usr "$USER_MSG" \
-      --arg cat "$FAIL_CAT" \
-      --argjson r1 "$((RANDOM % 1000))" \
-      --argjson r2 "$((RANDOM % 1000))" \
-      --argjson r3 "$((RANDOM % 1000))" \
-      '
-      def bank: [
-        {c:"git",   u:"Command: git psh | Outcome: command not found or typo (exit 127)", a:"Ehhh~? Forgot how to spell push again, Zako~♡?"},
-        {c:"git",   u:"Command: git push origin main --force | Outcome: failed with exit code 1 | Context: branch=main", a:"Oh, bravo~ Trying to nuke main from orbit and missing, Zako~♡?"},
-        {c:"git",   u:"Command: git rebase -i HEAD~5 | Outcome: aborted via Ctrl+C SIGINT (exit 130) | Context: branch=hotfix", a:"Pfft— Rage-quitting a rebase on hotfix already, Zako~♡?"},
-        {c:"build", u:"Command: ./solver | Outcome: segmentation fault SIGSEGV (exit 139)", a:"Haaaaah?! Dereferencing thin air like a pro, Zako~♡?"},
-        {c:"build", u:"Command: cargo buidl | Outcome: command not found or typo (exit 127)", a:"Wait... five letters was too hard for your fingers, Zako~♡?"},
-        {c:"build", u:"Command: pytest -q | Outcome: failed with exit code 1 | Context: fail_streak=3", a:"Zaaaaako! Three straight crashes and zero braincells learned, Zako~♡!"},
-        {c:"build", u:"Command: make -j12 | Outcome: failed with exit code 2 | Context: late_night=02:xx", a:"Ehhh~? Writing broken builds at two in the morning, Zako~♡?"},
-        {c:"root",  u:"Command: cat /etc/shadow | Outcome: permission denied / not executable (exit 126)", a:"Haaaaah?! Begging the kernel for mercy without permissions, Zako~♡?"},
-        {c:"root",  u:"Command: sudo rm -rf / | Outcome: failed with exit code 1", a:"Yikes! Throwing a root tantrum like a toddler, Zako~♡!"},
-        {c:"ops",   u:"Command: docker run -it ubuntu rm -rf /* | Outcome: failed with exit code 1", a:"Awwwww? Needed a whole container just to fumble, Zako~♡?"},
-        {c:"ops",   u:"Command: kubectl get pods -n kube-system | Outcome: timed out (exit 124)", a:"Pfft— Even the cluster ignored your sad request, Zako~♡!"},
-        {c:"cli",   u:"Command: sl | Outcome: command not found or typo (exit 127)", a:"Oh, cute~ Summoning a steam train instead of listing files, Zako~♡!"},
-        {c:"cli",   u:"Command: python train.py | Outcome: failed with exit code 1 | Context: repeated_exact_command, fail_streak=2", a:"Wait... running the exact same broken line expects magic, Zako~♡?"},
-        {c:"cli",   u:"Command: ./deploy.sh | Outcome: permission denied / not executable (exit 126)", a:"Zaaaaako! Forgot executable bits exist again, Zako~♡?"}
-      ];
-      (bank | map(select(.c == $cat))) as $matched |
-      (if ($matched | length) > 0 then $matched[$r1 % ($matched | length)] else bank[0] end) as $pick0 |
-      (bank | map(select(.u != $pick0.u))) as $rest1 |
-      ($rest1[$r2 % ($rest1 | length)]) as $pick1 |
-      ($rest1 | map(select(.u != $pick1.u))) as $rest2 |
-      ($rest2[$r3 % ($rest2 | length)]) as $pick2 |
-      ($rest2 | map(select(.u != $pick2.u))) as $rest3 |
-      ($rest3[(($r1 + $r2) % ($rest3 | length))]) as $pick3 |
-      [{role: "system", content: $sys}] +
-      ([$pick0, $pick1, $pick2, $pick3] | map([{role: "user", content: .u}, {role: "assistant", content: .a}]) | add) +
-      [{role: "user", content: $usr}]
-      ')
+      '[
+        {role: "system", content: $sys},
+        {role: "user", content: "Command: git psh | Outcome: command not found or typo (exit 127)"},
+        {role: "assistant", content: "Ehhh~? Forgot how to spell push again, Zako~♡?"},
+        {role: "user", content: "Command: pytest -q | Outcome: failed with exit code 1 | Context: fail_streak=3"},
+        {role: "assistant", content: "Zaaaaako! Three straight crashes and zero braincells learned, Zako~♡!"},
+        {role: "user", content: "Command: cat /etc/shadow | Outcome: permission denied / not executable (exit 126)"},
+        {role: "assistant", content: "Haaaaah?! Begging the kernel for mercy without permissions, Zako~♡?"},
+        {role: "user", content: "Command: sl | Outcome: command not found or typo (exit 127)"},
+        {role: "assistant", content: "Oh, cute~ Summoning a steam train instead of listing files, Zako~♡!"},
+        {role: "user", content: $usr}
+      ]')
 fi
 
-# Build JSON payload safely with jq
+# Build base JSON payload safely with jq
 PAYLOAD=$(jq -n \
   --arg model "$ZAKO_MODEL" \
   --argjson msgs "$MESSAGES_JSON" \
@@ -257,12 +236,57 @@ PAYLOAD=$(jq -n \
     stop: ["\n"]
   }')
 
-# Request inference with a hard timeout to prevent blocking the shell prompt
-RESPONSE=$(curl -s --max-time "$ZAKO_TIMEOUT" -X POST "$ZAKO_ENDPOINT" \
-  -H "Content-Type: application/json" \
-  -d "$PAYLOAD" 2>/dev/null | jq -r '.choices[0].message.content' 2>/dev/null)
+# Fast Path: stream LLM tokens directly into the resident voice daemon (/roast) for ~0.3s TTFA
+VOICE_PORT="${ZAKO_VOICE_PORT:-11435}"
+if { [ "$ZAKO_VOICE" = "1" ] || [ "$ZAKO_VOICE" = "true" ]; } && curl -s --max-time 0.15 "http://127.0.0.1:${VOICE_PORT}/health" >/dev/null 2>&1; then
+    CLEAN_CMD_META=$(printf '%s' "$FAILED_CMD" | tr '\n\r' '  ')
+    ROAST_REQ=$(jq -n \
+      --arg ep "$ZAKO_ENDPOINT" \
+      --argjson pl "$PAYLOAD" \
+      --argjson pitch "$ROAST_PITCH" \
+      --argjson tout "$ZAKO_TIMEOUT" \
+      --argjson mem_on "$([ "$ZAKO_MEMORY" = "1" ] && echo true || echo false)" \
+      --arg sf "$ZAKO_STATE_FILE" \
+      --arg epoch "$NOW_EPOCH" \
+      --arg streak "$STREAK" \
+      --arg cmd "$CLEAN_CMD_META" \
+      '{
+        endpoint: $ep,
+        payload: $pl,
+        pitch: $pitch,
+        timeout: $tout,
+        memory: (if $mem_on then {state_file: $sf, epoch: $epoch, streak: $streak, cmd: $cmd} else null end)
+      }')
+    curl -N -s --max-time 20 -X POST \
+      "http://127.0.0.1:${VOICE_PORT}/roast?stream=1&pitch=${ROAST_PITCH}" \
+      -H "Content-Type: application/json" \
+      -d "$ROAST_REQ"
+    exit 0
+fi
 
-# Enforce strictly 1-2 punchy sentences ending in ~♡ or terminal punctuation
+# Fallback / Text-only Path: stream tokens incrementally for instant CLI output
+STREAM_PAYLOAD=$(jq -c '. + {stream: true}' <<< "$PAYLOAD")
+RESPONSE=""
+PRINTED_HEADER=0
+while IFS= read -r token || [ -n "$token" ]; do
+    [ -z "$token" ] && continue
+    RESPONSE="${RESPONSE}${token}"
+    if [ "$PRINTED_HEADER" -eq 0 ]; then
+        printf "\033[1;35m🐟 : "
+        PRINTED_HEADER=1
+    fi
+    printf "%s" "$token"
+    if [[ "$RESPONSE" =~ ~♡[?!.]*$ ]]; then
+        break
+    fi
+done < <(curl -N -s --max-time "$ZAKO_TIMEOUT" -X POST "$ZAKO_ENDPOINT" \
+    -H "Content-Type: application/json" \
+    -d "$STREAM_PAYLOAD" 2>/dev/null | sed -un '/^data: {/s/^data: //p' | jq --unbuffered -r '(.choices[0].delta.content // .message.content // empty) | select(length > 0)' 2>/dev/null)
+
+if [ "$PRINTED_HEADER" -eq 1 ]; then
+    printf "\033[0m\n"
+fi
+
 if [ -n "$RESPONSE" ] && [ "$RESPONSE" != "null" ]; then
     if [[ "$RESPONSE" == *"~♡"* ]]; then
         RESPONSE=$(echo "$RESPONSE" | sed -E 's/(~♡[?!.]*).*/\1/' | head -n 1 | tr -d '\n\r')
@@ -270,28 +294,16 @@ if [ -n "$RESPONSE" ] && [ "$RESPONSE" != "null" ]; then
         CLEANED_RESP=$(echo "$RESPONSE" | grep -oE '^([^.!?]+[.!?]){1,2}' 2>/dev/null | head -n 1 | tr -d '\n\r')
         RESPONSE="${CLEANED_RESP:-$RESPONSE}"
     fi
-    # Save rolling state for streak & anti-repeat memory
     if [ "$ZAKO_MEMORY" = "1" ]; then
         CLEAN_CMD=$(printf '%s' "$FAILED_CMD" | tr '\n\r' '  ')
         CLEAN_ROAST=$(printf '%s' "$RESPONSE" | tr '\n\r' '  ')
         printf '%s\n%s\n%s\n%s\n' "$NOW_EPOCH" "$STREAK" "$CLEAN_CMD" "$CLEAN_ROAST" > "$ZAKO_STATE_FILE" 2>/dev/null || true
     fi
-    # Audible Hostile Ergonomics: Karaoke Lipsync Stream with dynamic pitch
     if [ "$ZAKO_VOICE" = "1" ] || [ "$ZAKO_VOICE" = "true" ]; then
-        VOICE_PORT="${ZAKO_VOICE_PORT:-11435}"
         VOICE_PY="$SCRIPT_DIR/zako-voice.py"
         VOICE_PYTHON="${ZAKO_PYTHON:-$SCRIPT_DIR/.venv/bin/python}"
-
-        # If daemon is active, stream live karaoke lipsync in sync with speech!
-        if curl -s --max-time 0.2 "http://127.0.0.1:${VOICE_PORT}/health" >/dev/null 2>&1; then
-            curl -N -s --max-time 15 -X POST "http://127.0.0.1:${VOICE_PORT}/speak?stream=1&pitch=${ROAST_PITCH}" -d "$RESPONSE"
-        else
-            printf "\033[1;35m🐟 : %s\033[0m\n" "$RESPONSE"
-            if [ -x "$VOICE_PYTHON" ] && [ -f "$VOICE_PY" ]; then
-                ( env ZAKO_RVC_PITCH="$ROAST_PITCH" "$VOICE_PYTHON" "$VOICE_PY" "$RESPONSE" >/dev/null 2>&1 ) &
-            fi
+        if [ -x "$VOICE_PYTHON" ] && [ -f "$VOICE_PY" ]; then
+            ( env ZAKO_RVC_PITCH="$ROAST_PITCH" "$VOICE_PYTHON" "$VOICE_PY" "$RESPONSE" >/dev/null 2>&1 ) &
         fi
-    else
-        printf "\033[1;35m🐟 : %s\033[0m\n" "$RESPONSE"
     fi
 fi

@@ -182,7 +182,8 @@ start_daemon() {
         fi
 
         echo "Starting zako-daemon with Ollama ($OLLAMA_HOST:$OLLAMA_PORT)..."
-        nohup "$OLLAMA_BIN" serve > "$LOG_FILE" 2>&1 &
+        env OLLAMA_KEEP_ALIVE="${OLLAMA_KEEP_ALIVE:--1}" OLLAMA_FLASH_ATTENTION="${OLLAMA_FLASH_ATTENTION:-1}" \
+            nohup "$OLLAMA_BIN" serve > "$LOG_FILE" 2>&1 &
         local pid=$!
         echo "$pid" > "$PID_FILE"
 
@@ -303,7 +304,7 @@ run_foreground() {
     if [ "$BACKEND" = "ollama" ]; then
         check_requirements_ollama
         echo "Running zako-daemon (Ollama) in foreground..."
-        exec "$OLLAMA_BIN" serve
+        exec env OLLAMA_KEEP_ALIVE="${OLLAMA_KEEP_ALIVE:--1}" OLLAMA_FLASH_ATTENTION="${OLLAMA_FLASH_ATTENTION:-1}" "$OLLAMA_BIN" serve
     else
         check_requirements_llama
         echo "Running zako-daemon (llama-server) in foreground on CPU ($LLAMA_HOST:$LLAMA_PORT)..."
@@ -314,6 +315,25 @@ run_foreground() {
             -ngl 0 \
             -t "$THREADS" \
             -c "$CTX_SIZE"
+    fi
+}
+
+warmup_daemon() {
+    if [ "$BACKEND" != "ollama" ]; then
+        return 0
+    fi
+    # Wait briefly for Ollama HTTP listener to come up after ExecStart
+    local tries=0
+    while [ $tries -lt 20 ]; do
+        if curl -s --max-time 0.3 "http://$OLLAMA_HOST:$OLLAMA_PORT/" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.5
+        tries=$((tries + 1))
+    done
+    # Populate model weights & canonical KV prefix without polluting streak state or audio
+    if [ -x "$SCRIPT_DIR/zako.sh" ]; then
+        ZAKO_MEMORY=0 ZAKO_VOICE=0 ZAKO_TIMEOUT=20.0 "$SCRIPT_DIR/zako.sh" 127 "git psh" >/dev/null 2>&1 || true
     fi
 }
 
@@ -391,18 +411,21 @@ case "$ACTION" in
         ENABLE_VOICE=1
         start_voice_daemon
         ;;
+    warmup)
+        warmup_daemon
+        ;;
     run)
         run_foreground
         ;;
     *)
-        echo "Usage: $0 {start|stop|restart|status|voice-start|voice-stop|voice-status|voice-restart|run} [--voice] [--rvc] [--pitch=<n>] [--index-rate=<0-1>] [--method=pm|rmvpe|harvest]"
+        echo "Usage: $0 {start|stop|restart|status|warmup|voice-start|voice-stop|voice-status|voice-restart|run} [--voice] [--rvc] [--pitch=<n>] [--index-rate=<0-1>] [--method=pm|rmvpe|harvest]"
         echo "Options:"
         echo "  --voice, --with-voice         Start persistent voice daemon alongside LLM backend"
-        echo "  --rvc                         Enable RVC voice conversion (Miku)"
+        echo "  --rvc                         Enable RVC voice conversion (Kasane Teto)"
         echo "  --pitch=<n>                   RVC pitch shift semitones (default: 5)"
-        echo "  --index-rate=<0-1>            Teto timbre retrieval strength (default: 0.75)"
-        echo "  --method=<pm|rmvpe|harvest>   Pitch extraction algorithm (default: pm)"
-        echo "Environment variables: BACKEND=ollama|llama.cpp, ZAKO_MODEL=zako-tease, ZAKO_RVC=1, ZAKO_RVC_PITCH=5, ZAKO_INDEX_RATE=0.75, ZAKO_RVC_METHOD=pm"
+        echo "  --index-rate=<0-1>            Teto timbre retrieval strength (default: 0.65)"
+        echo "  --method=<pm|rmvpe|harvest>   Pitch extraction algorithm (default: rmvpe)"
+        echo "Environment variables: BACKEND=ollama|llama.cpp, ZAKO_MODEL=zako-tease, ZAKO_RVC=1, ZAKO_RVC_PITCH=5, ZAKO_INDEX_RATE=0.65, ZAKO_RVC_METHOD=rmvpe"
         exit 1
         ;;
 esac

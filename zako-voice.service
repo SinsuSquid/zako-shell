@@ -15,6 +15,9 @@ Environment="ZAKO_RVC_PITCH=5"
 Environment="ZAKO_INDEX_RATE=0.65"
 Environment="ZAKO_RVC_METHOD=rmvpe"
 Environment="ZAKO_VOICE_PORT=11435"
+Environment="ZAKO_KOKORO_THREADS=6"
+Environment="ZAKO_RVC_TPAD_MS=200"
+OOMScoreAdjust=-100
 
 [Install]
 WantedBy=default.target

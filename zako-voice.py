@@ -21,6 +21,38 @@ VOICES_PATH = os.environ.get("ZAKO_KOKORO_VOICES", os.path.join(KOKORO_DIR, "voi
 KOKORO_VOICE = os.environ.get("ZAKO_KOKORO_VOICE", "0.65*af_bella+0.35*af_heart")
 VOICE_SPEED = float(os.environ.get("ZAKO_KOKORO_SPEED", os.environ.get("ZAKO_VOICE_SPEED", "0.92")))
 KOKORO_LANG = os.environ.get("ZAKO_KOKORO_LANG", "en-us")
+KOKORO_THREADS = int(os.environ.get("ZAKO_KOKORO_THREADS", os.environ.get("ZAKO_CPU_THREADS", "6")))
+
+# Canonical openers pre-warmed by the voice daemon for 0 ms TTFA hits
+CACHED_OPENERS = (
+    "Zaaaaako!",
+    "Haaaaah?!",
+    "Ehhh~?",
+    "Pfft—",
+    "Oh, bravo~",
+    "Wait...",
+    "Seriously?",
+    "Yikes!",
+    "Oh, cute~",
+    "Awwwww?",
+)
+
+
+def load_kokoro(model_path: str = MODEL_PATH, voices_path: str = VOICES_PATH, threads: int = KOKORO_THREADS):
+    """Load Kokoro-82M with CPU-core-pinned ONNX Runtime threading."""
+    from kokoro_onnx import Kokoro
+    try:
+        import onnxruntime as ort
+        if hasattr(Kokoro, "from_session"):
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = max(1, int(threads))
+            opts.inter_op_num_threads = 1
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            sess = ort.InferenceSession(model_path, opts)
+            return Kokoro.from_session(sess, voices_path)
+    except Exception:
+        pass
+    return Kokoro(model_path, voices_path)
 
 
 def resolve_kokoro_voice(spec: str, voices_path: str = VOICES_PATH):
@@ -143,6 +175,25 @@ def split_into_chunks(text: str) -> list[str]:
     return chunks if chunks else [text]
 
 
+def pop_stream_chunk(buf: str, allow_clause_split: bool = False) -> tuple[str | None, str]:
+    """Extract the next speakable chunk from a streaming token buffer, returning (chunk, rest)."""
+    # Primary boundary: completed sentence ender (. ! ? optionally after ~♡), em-dash, or standalone tilde opener followed by whitespace
+    m = re.match(r"^(.*?(?:[.!?]+(?:~♡[?!.]*)?|~♡[?!.]*|—|~))\s+(.*)$", buf, flags=re.DOTALL)
+    if m:
+        head, tail = m.group(1).strip(), m.group(2)
+        # Keep ellipsis or ~♡ trailing punctuation attached when tail starts with punct
+        if head and (not tail or tail[0] not in ".!?♡"):
+            return head, tail
+
+    # Adaptive clause hack: if no audio has started yet, flush long lead clauses on comma/semicolon
+    if allow_clause_split:
+        m_clause = re.match(r"^(\S+(?:\s+\S+){3,}?[,;])\s+(.*)$", buf, flags=re.DOTALL)
+        if m_clause:
+            return m_clause.group(1).strip(), m_clause.group(2)
+
+    return None, buf
+
+
 def main():
     raw_text = " ".join(sys.argv[1:]) if len(sys.argv) > 1 else sys.stdin.read()
     if not raw_text.strip():
@@ -158,8 +209,7 @@ def main():
     chunks = split_into_chunks(text)
 
     try:
-        from kokoro_onnx import Kokoro
-        kokoro = Kokoro(MODEL_PATH, VOICES_PATH)
+        kokoro = load_kokoro(MODEL_PATH, VOICES_PATH, threads=KOKORO_THREADS)
         voice = resolve_kokoro_voice(KOKORO_VOICE, VOICES_PATH)
         for chunk in chunks:
             samples, sr = kokoro.create(chunk, voice=voice, speed=VOICE_SPEED, lang=KOKORO_LANG)

@@ -6,9 +6,12 @@ Wants=zako-voice.service
 [Service]
 Type=exec
 ExecStart=%h/.local/bin/ollama serve
+ExecStartPost=-%h/Projects/zako-shell/zako-daemon.sh warmup
 Restart=on-failure
 RestartSec=3
 Environment="OLLAMA_IGPU_ENABLE=1"
+Environment="OLLAMA_KEEP_ALIVE=-1"
+Environment="OLLAMA_FLASH_ATTENTION=1"
 
 [Install]
 WantedBy=default.target

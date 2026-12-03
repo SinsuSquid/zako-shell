@@ -1,7 +1,6 @@
 [Unit]
 Description=Zako Hostile Ergonomics Daemon (Ollama)
 After=network.target
-Wants=zako-voice.service
 
 [Service]
 Type=exec

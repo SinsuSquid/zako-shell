@@ -47,7 +47,7 @@ ${BOLD}Options:${RESET}
   --model=<3b|1.5b|0.5b|none>
                             Ollama model persona to pull and build (default: 3b)
   --no-model                Skip pulling and building Ollama models
-  --with-voice              Set up Python voice environment (.venv) for sherpa-onnx + RVC
+  --with-voice              Set up Python voice environment (.venv) for Kokoro-82M + RVC
   --systemd                 Install and enable systemd user services for auto-start
   --dry-run                 Show actions that would be performed without modifying anything
   -h, --help                Show this help message
@@ -431,17 +431,24 @@ log_step "5/5" "Configuring optional services..."
 if [ "$SETUP_VOICE" -eq 1 ]; then
     log_info "Setting up Python voice environment (.venv)..."
     if [ "$DRY_RUN" -eq 1 ]; then
-        log_info "[Dry-Run] Would create .venv and install voice dependencies (sherpa-onnx, soundfile, infer-rvc-python)"
+        log_info "[Dry-Run] Would create .venv and install voice dependencies (kokoro-onnx, soundfile, infer-rvc-python)"
     else
         if command -v uv >/dev/null 2>&1; then
             uv venv --python 3.10 "$SCRIPT_DIR/.venv" || uv venv "$SCRIPT_DIR/.venv"
-            uv pip install --python "$SCRIPT_DIR/.venv" "sherpa-onnx==1.10.46" soundfile numpy "setuptools<82" "librosa>=0.10" infer-rvc-python
+            uv pip install --python "$SCRIPT_DIR/.venv" soundfile numpy "setuptools<82" "librosa>=0.10" infer-rvc-python kokoro-onnx onnxruntime
         elif command -v python3 >/dev/null 2>&1; then
             python3 -m venv "$SCRIPT_DIR/.venv"
             "$SCRIPT_DIR/.venv/bin/pip" install --upgrade pip
-            "$SCRIPT_DIR/.venv/bin/pip" install "sherpa-onnx==1.10.46" soundfile numpy "setuptools<82" "librosa>=0.10" infer-rvc-python
+            "$SCRIPT_DIR/.venv/bin/pip" install soundfile numpy "setuptools<82" "librosa>=0.10" infer-rvc-python kokoro-onnx onnxruntime
         else
             log_warn "python3 not found; could not create .venv."
+        fi
+        mkdir -p "$SCRIPT_DIR/voices/kokoro"
+        if [ ! -f "$SCRIPT_DIR/voices/kokoro/voices-v1.0.bin" ]; then
+            curl -L -sSf -o "$SCRIPT_DIR/voices/kokoro/voices-v1.0.bin" "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin" || log_warn "Could not download Kokoro voices-v1.0.bin"
+        fi
+        if [ ! -f "$SCRIPT_DIR/voices/kokoro/kokoro-v1.0.onnx" ]; then
+            curl -L -sSf -o "$SCRIPT_DIR/voices/kokoro/kokoro-v1.0.onnx" "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx" || log_warn "Could not download Kokoro kokoro-v1.0.onnx"
         fi
         log_ok "Voice environment prepared in $SCRIPT_DIR/.venv."
     fi

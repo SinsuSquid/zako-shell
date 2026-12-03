@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
 zako-voice-daemon.py - Persistent background audio daemon for zako-shell.
-Powered exclusively by Kasane Teto (重音テト) RVC v2:
-- Base TTS: Microsoft Edge-TTS (en-US-AvaNeural)
+Powered exclusively by offline Kokoro-82M + Kasane Teto (重音テト) RVC v2:
+- Base TTS: Offline Kokoro-82M ONNX (0.65*af_bella + 0.35*af_heart @ 0.92x)
 - Ultra-Fast Direct In-Memory Pipeline:
+  * Preloaded Kokoro-82M ONNX synthesizer
   * Preloaded HuBERT feature extractor
   * Preloaded RMVPE deep pitch estimator (studio quality)
   * Preloaded FAISS vector retrieval index (zero disk reload lag)
   * Optimized ONNX Runtime engine (KasaneTeto.onnx, 6 threads, ORT_ENABLE_ALL)
 - Pitch: +5 (The Calibrated Sweet Spot)
-Delivers instant, audible psychological damage (~1.1s latency) whenever exit code != 0.
+Delivers instant, 100% offline audible psychological damage whenever exit code != 0.
 """
 
 import os
@@ -22,7 +23,6 @@ import tempfile
 import subprocess
 import threading
 import json
-import asyncio
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 from typing import Optional
@@ -55,8 +55,13 @@ HOST = os.environ.get("ZAKO_VOICE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("ZAKO_VOICE_PORT", "11435"))
 ENABLE_RVC = os.environ.get("ZAKO_RVC", "1").lower() in ("1", "true", "yes")
 
-# Base TTS Engine: Edge-TTS
-EDGE_VOICE = os.environ.get("ZAKO_EDGE_VOICE", "en-US-AvaNeural")
+# Base TTS Engine: Offline Kokoro-82M ONNX
+KOKORO_DIR = os.path.join(SCRIPT_DIR, "voices", "kokoro")
+KOKORO_MODEL_PATH = os.environ.get("ZAKO_KOKORO_MODEL", os.path.join(KOKORO_DIR, "kokoro-v1.0.onnx"))
+KOKORO_VOICES_PATH = os.environ.get("ZAKO_KOKORO_VOICES", os.path.join(KOKORO_DIR, "voices-v1.0.bin"))
+KOKORO_VOICE = os.environ.get("ZAKO_KOKORO_VOICE", "0.65*af_bella+0.35*af_heart")
+KOKORO_SPEED = float(os.environ.get("ZAKO_KOKORO_SPEED", "0.92"))
+KOKORO_LANG = os.environ.get("ZAKO_KOKORO_LANG", "en-us")
 
 # Model Paths: Kasane Teto & RMVPE
 TETO_ONNX_PATH = os.environ.get("ZAKO_TETO_MODEL", os.path.join(SCRIPT_DIR, "voices", "KasaneTeto.onnx"))
@@ -66,7 +71,7 @@ RMVPE_PATH = os.environ.get("ZAKO_RMVPE_PATH", os.path.join(SCRIPT_DIR, "rmvpe.p
 # RVC Parameters (Default: +5 pitch, rmvpe method)
 RVC_PITCH = int(os.environ.get("ZAKO_RVC_PITCH", "5"))
 RVC_METHOD = os.environ.get("ZAKO_RVC_METHOD", "rmvpe")
-INDEX_RATE = float(os.environ.get("ZAKO_INDEX_RATE", "0.75"))
+INDEX_RATE = float(os.environ.get("ZAKO_INDEX_RATE", "0.65"))
 CPU_THREADS = int(os.environ.get("ZAKO_CPU_THREADS", "6"))
 
 
@@ -90,6 +95,9 @@ class DirectOnnxNetG:
 
 class VoiceServer:
     def __init__(self):
+        self.kokoro = None
+        self.kokoro_voice = None
+        self.signal = None
         self.hubert = None
         self.rmvpe = None
         self.pipe = None
@@ -122,27 +130,42 @@ class VoiceServer:
                 self.play_queue.task_done()
 
     def _init_engine(self):
+        from scipy import signal
+        self.signal = signal
+
+        # Preload offline Kokoro-82M base TTS
+        if os.path.isfile(KOKORO_MODEL_PATH) and os.path.isfile(KOKORO_VOICES_PATH):
+            try:
+                from kokoro_onnx import Kokoro
+                t_k = time.time()
+                self.kokoro = Kokoro(KOKORO_MODEL_PATH, KOKORO_VOICES_PATH)
+                self.kokoro_voice = zako_voice.resolve_kokoro_voice(KOKORO_VOICE, KOKORO_VOICES_PATH)
+                print(f"  ✓ Kokoro-82M preloaded in {time.time() - t_k:.2f}s ({KOKORO_VOICE} @ {KOKORO_SPEED}x)")
+            except Exception as e:
+                print(f"[!] Error loading Kokoro-82M: {e}")
+                self.kokoro = None
+        else:
+            print(f"[!] Warning: Kokoro-82M model files not found in '{KOKORO_DIR}'.")
+
         if not ENABLE_RVC:
-            print("[*] RVC is disabled by configuration. Running in raw Edge-TTS mode.")
+            print("[*] RVC is disabled by configuration. Running in raw Kokoro-82M mode.")
             return
 
         if not os.path.isfile(TETO_ONNX_PATH):
             print(f"[!] Warning: KasaneTeto.onnx not found at '{TETO_ONNX_PATH}'. Running without RVC.")
             return
 
-        print(f"[*] Preloading Kasane Teto In-Memory Engine (Ava, pitch=+{RVC_PITCH}, method={RVC_METHOD})...")
+        print(f"[*] Preloading Kasane Teto In-Memory Engine (Kokoro, pitch=+{RVC_PITCH}, method={RVC_METHOD})...")
         t_start = time.time()
         try:
             import onnxruntime as ort
             import faiss
-            from scipy import signal
             from infer_rvc_python.lib.audio import load_audio
             from infer_rvc_python.root_pipe import VC, bh, ah
             from infer_rvc_python.main import load_hu_bert, Config
             from infer_rvc_python.lib.rmvpe import RMVPE
 
             self.load_audio = load_audio
-            self.signal = signal
             self.bh = bh
             self.ah = ah
 
@@ -251,38 +274,30 @@ class VoiceServer:
         output_samples = audio_opt[self.pipe.t_pad_tgt : -self.pipe.t_pad_tgt]
         return output_samples
 
-    def _synthesize_edge_tts(self, text: str) -> np.ndarray:
-        """Synthesize base audio in-memory using Microsoft Edge-TTS (zero ffmpeg / zero disk)."""
+    @staticmethod
+    def _trim_silence(audio: np.ndarray, thr: float = 0.008, pad: int = 800) -> np.ndarray:
+        idx = np.where(np.abs(audio) > thr)[0]
+        if len(idx) == 0:
+            return audio
+        return audio[max(0, int(idx[0]) - pad) : min(len(audio), int(idx[-1]) + pad)]
+
+    def _synthesize_kokoro(self, text: str) -> Optional[np.ndarray]:
+        """Synthesize base audio offline in-memory using Kokoro-82M ONNX."""
+        if self.kokoro is None:
+            return None
         try:
-            import edge_tts
-            buf = io.BytesIO()
-
-            async def _run():
-                communicate = edge_tts.Communicate(text, EDGE_VOICE)
-                async for chunk in communicate.stream():
-                    if chunk["type"] == "audio":
-                        buf.write(chunk["data"])
-
-            asyncio.run(_run())
-            buf.seek(0)
-            if buf.getbuffer().nbytes == 0:
-                return None
-
-            audio_24k, sr = sf.read(buf, dtype="float32")
-            if audio_24k.ndim > 1:
-                audio_24k = audio_24k.mean(axis=1)
-
-            # Fast polyphase resample: 24kHz -> 16kHz
+            audio_24k, sr = self.kokoro.create(
+                text, voice=self.kokoro_voice, speed=KOKORO_SPEED, lang=KOKORO_LANG
+            )
+            audio_24k = self._trim_silence(audio_24k.astype(np.float32))
             if sr == 24000:
-                audio_16k = self.signal.resample_poly(audio_24k, 2, 3).astype(np.float32)
+                return self.signal.resample_poly(audio_24k, 2, 3).astype(np.float32)
             elif sr != 16000:
                 import librosa
-                audio_16k = librosa.resample(audio_24k, orig_sr=sr, target_sr=16000)
-            else:
-                audio_16k = audio_24k
-            return audio_16k
+                return librosa.resample(audio_24k, orig_sr=sr, target_sr=16000)
+            return audio_24k
         except Exception as e:
-            print(f"[!] In-memory Edge-TTS synthesis failed: {e}")
+            print(f"[!] Offline Kokoro-82M synthesis failed: {e}")
             return None
 
     def speak(self, text: str, pitch_shift: Optional[int] = None, index_rate: Optional[float] = None):
@@ -304,11 +319,11 @@ class VoiceServer:
                     continue
 
                 display_chunk = chunk.strip()
-                # Clean phonetic text strictly for TTS audio engine (e.g. Zako -> Zacco phonetics)
-                speech_chunk = zako_voice.clean_text_for_speech(chunk)
+                # Clean phonetic text strictly for Kokoro/espeak-ng audio engine
+                speech_chunk = zako_voice.clean_text_for_speech(chunk, backend="kokoro")
 
                 try:
-                    audio_16k = self._synthesize_edge_tts(speech_chunk)
+                    audio_16k = self._synthesize_kokoro(speech_chunk)
                     if audio_16k is None or len(audio_16k) == 0:
                         continue
 
@@ -347,7 +362,7 @@ class VoiceHTTPHandler(BaseHTTPRequestHandler):
                 "rvc_pitch": RVC_PITCH,
                 "index_rate": INDEX_RATE,
                 "rvc_method": RVC_METHOD,
-                "tts_backend": f"edge-tts ({EDGE_VOICE})",
+                "tts_backend": f"kokoro-82m ({KOKORO_VOICE} @ {KOKORO_SPEED}x)",
                 "engine": "fast-in-memory-onnx",
             }
             self.wfile.write(json.dumps(status_data).encode("utf-8"))

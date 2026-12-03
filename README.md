@@ -14,7 +14,7 @@
 
 ![Haaaaaaah?](zako-preview.gif)
 
-**An offline, zero-latency Hostile Ergonomics shell hook powered by `Ollama`, `llama.cpp`, and `sherpa-onnx` + RVC**  
+**An offline, zero-latency Hostile Ergonomics shell hook powered by `Ollama`, `llama.cpp`, and `Kokoro-82M` + Kasane Teto RVC**  
 *Because why should GitHub Copilot politely fix your typos when an AI brat can point, laugh, and audibly roast you in your headphones instead?*
 
 ---
@@ -97,7 +97,7 @@ ollama create zako-tease:0.5b -f Modelfiles/Modelfile.0.5b
 # Start LLM daemon:
 ./zako-daemon.sh start
 
-# Or start with full voice synthesis (preloaded GLaDOS + Miku RVC):
+# Or start with full voice synthesis (preloaded Kokoro-82M + Kasane Teto RVC):
 ./zako-daemon.sh start --with-voice --rvc
 ```
 
@@ -174,14 +174,19 @@ Tune your abuse parameters using environment variables in your shell profile (`~
 
 Want an AI brat to actually **verbally roast and giggle at you through your speakers or Bluetooth headphones** every time you fail a command? 📢♡
 
-- **The Voice**: 🥖 **Kasane Teto** (重音テト) — Powered by `edge-tts` (`en-US-AvaNeural`) + ONNX Runtime (`KasaneTeto.onnx`, `pitch +5`). Custom-trained from original UTAU datasets by **[@SinsuSquid](https://github.com/SinsuSquid)** — available on [Hugging Face (`SinsuSquid/Kasane-Teto-UTAU-RVC-v2`)](https://huggingface.co/SinsuSquid/Kasane-Teto-UTAU-RVC-v2)! Peak drill-haired chimera tsundere snark!
-- **Zero-Latency Prosody**: Sentence chunking + acoustic sanitization cleans raw tropes (calibrated `"Haaaaah?"`, snappy `"Zako"` ➔ `"Zacco"`, and teasing drawl `"Zaaaaako"`) and streams audio without blocking your prompt.
+- **The Voice**: 🥖 **Kasane Teto** (重音テト) — 100% offline **Kokoro-82M** (`0.65*af_bella+0.35*af_heart @ 0.92x`) + ONNX Runtime (`KasaneTeto.onnx`, `pitch +5`, `index_rate=0.65`). Custom-trained from original UTAU datasets by **[@SinsuSquid](https://github.com/SinsuSquid)** — available on [Hugging Face (`SinsuSquid/Kasane-Teto-UTAU-RVC-v2`)](https://huggingface.co/SinsuSquid/Kasane-Teto-UTAU-RVC-v2)! Peak drill-haired chimera tsundere snark!
+- **Zero-Latency Prosody**: Sentence chunking + IPA-calibrated acoustic sanitization cleans raw tropes (`Hah?!`, `Eh?`, `Aw?`, and `Zaaaaako` ➔ `Zako`) and streams audio without blocking your prompt.
 
 ### 1. Setup Voice Environment:
 ```bash
 # Setup self-contained Python 3.10 virtual environment
 uv venv --python 3.10 .venv
-uv pip install --python .venv "sherpa-onnx==1.10.46" soundfile numpy "setuptools<82" "librosa>=0.10" infer-rvc-python edge-tts onnx onnxruntime
+uv pip install --python .venv soundfile numpy "setuptools<82" "librosa>=0.10" infer-rvc-python kokoro-onnx onnxruntime
+
+# Download offline Kokoro-82M base TTS model & voice embeddings:
+mkdir -p voices/kokoro
+curl -L -o voices/kokoro/voices-v1.0.bin "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin"
+curl -L -o voices/kokoro/kokoro-v1.0.onnx "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx"
 
 # Download Kasane Teto model and retrieval index directly from Hugging Face:
 curl -L -o voices/KasaneTeto.onnx "https://huggingface.co/SinsuSquid/Kasane-Teto-UTAU-RVC-v2/resolve/main/KasaneTeto.onnx"
@@ -198,11 +203,11 @@ Now every mistyped command triggers verbal mockery in the background while your 
 ### 3. Persistent Voice Daemon (Ultra-Fast Preloaded Audio):
 To eliminate model cold-start delays, manage the voice daemon via `zako-daemon.sh`:
 ```bash
-# Start Kasane Teto voice daemon (Ava +2, pure ONNX runtime):
+# Start Kasane Teto voice daemon (Kokoro-82M + Teto RVC, pure ONNX runtime):
 ./zako-daemon.sh voice-start --rvc
 
 # Customize pitch and extraction algorithm (pm, rmvpe, or harvest):
-./zako-daemon.sh voice-restart --rvc --pitch=5 --index-rate=0.75 --method=pm
+./zako-daemon.sh voice-restart --rvc --pitch=5 --index-rate=0.65 --method=rmvpe
 
 # Check unified daemon status:
 ./zako-daemon.sh status

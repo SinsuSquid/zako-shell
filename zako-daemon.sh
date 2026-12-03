@@ -47,7 +47,7 @@ ENABLE_VOICE="${ZAKO_VOICE_DAEMON:-0}"
 ENABLE_RVC="${ZAKO_RVC:-0}"
 RVC_METHOD="${ZAKO_RVC_METHOD:-rmvpe}"
 RVC_PITCH="${ZAKO_RVC_PITCH:-5}"
-INDEX_RATE="${ZAKO_INDEX_RATE:-0.75}"
+INDEX_RATE="${ZAKO_INDEX_RATE:-0.65}"
 
 # Auto-detect best python interpreter for voice daemon
 detect_voice_python() {
@@ -149,7 +149,7 @@ status_voice_daemon() {
         local rvc_method
         rvc_method=$(echo "$health" | jq -r '.rvc_method // empty' 2>/dev/null || echo "")
         local tts_engine
-        tts_engine=$(echo "$health" | jq -r '.tts_backend // "edge-tts"' 2>/dev/null || echo "edge-tts")
+        tts_engine=$(echo "$health" | jq -r '.tts_backend // "kokoro-82m"' 2>/dev/null || echo "kokoro-82m")
 
         echo "zako-voice-daemon is running at http://127.0.0.1:$VOICE_PORT ♡"
         if [ "$rvc_on" = "true" ]; then

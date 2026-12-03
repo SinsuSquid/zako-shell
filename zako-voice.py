@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-zako-voice.py - Audio speech synthesis for zako-shell powered by sherpa-onnx (VITS GLaDOS).
+zako-voice.py - Audio speech synthesis for zako-shell powered by Kokoro-82M ONNX.
 Enforces audible Hostile Ergonomics whenever Zako triggers exit code != 0.
 """
 
@@ -14,19 +14,43 @@ import soundfile as sf
 
 # Resolve directories relative to this script
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_DIR = os.path.join(SCRIPT_DIR, "voices", "vits-piper-en_US-glados")
+KOKORO_DIR = os.path.join(SCRIPT_DIR, "voices", "kokoro")
 
-MODEL_PATH = os.environ.get("ZAKO_VOICE_MODEL", os.path.join(MODEL_DIR, "en_US-glados.onnx"))
-TOKENS_PATH = os.environ.get("ZAKO_VOICE_TOKENS", os.path.join(MODEL_DIR, "tokens.txt"))
-DATA_DIR = os.environ.get("ZAKO_VOICE_DATA", os.path.join(MODEL_DIR, "espeak-ng-data"))
-VOICE_SPEED = float(os.environ.get("ZAKO_VOICE_SPEED", "1.0"))
+MODEL_PATH = os.environ.get("ZAKO_KOKORO_MODEL", os.path.join(KOKORO_DIR, "kokoro-v1.0.onnx"))
+VOICES_PATH = os.environ.get("ZAKO_KOKORO_VOICES", os.path.join(KOKORO_DIR, "voices-v1.0.bin"))
+KOKORO_VOICE = os.environ.get("ZAKO_KOKORO_VOICE", "0.65*af_bella+0.35*af_heart")
+VOICE_SPEED = float(os.environ.get("ZAKO_KOKORO_SPEED", os.environ.get("ZAKO_VOICE_SPEED", "0.92")))
+KOKORO_LANG = os.environ.get("ZAKO_KOKORO_LANG", "en-us")
 
 
-def clean_text_for_speech(text: str) -> str:
+def resolve_kokoro_voice(spec: str, voices_path: str = VOICES_PATH):
+    """Resolve a Kokoro voice name or weighted blend like '0.65*af_bella+0.35*af_heart'."""
+    if "+" not in spec and "*" not in spec:
+        return spec.strip()
+    voices_npz = np.load(voices_path)
+    blended = None
+    total_w = 0.0
+    for part in spec.split("+"):
+        part = part.strip()
+        if "*" in part:
+            w_str, vname = part.split("*", 1)
+            w = float(w_str.strip())
+            vname = vname.strip()
+        else:
+            w = 1.0
+            vname = part
+        vec = voices_npz[vname]
+        blended = vec * w if blended is None else blended + vec * w
+        total_w += w
+    return blended / total_w if total_w > 0 else blended
+
+
+def clean_text_for_speech(text: str, backend: str = "edge") -> str:
     """
     Hijack and sanitize LLM raw output for optimal TTS phonetics.
     Replaces awkward written anime tropes (e.g., 'Haaah?', 'Zako~♡') with
-    crisp, natural phonetics.
+    crisp, natural phonetics. When backend='kokoro', normalizes elongated vowels
+    and consonant-only interjections so espeak-ng never spells or slurs them.
     """
     if not text:
         return ""
@@ -36,17 +60,29 @@ def clean_text_for_speech(text: str) -> str:
     clean = ansi_regex.sub("", text)
     clean = re.sub(r"^🐟\s*:\s*", "", clean)
 
+    is_kokoro = (backend or "").lower() == "kokoro"
+
     # 2. Specific word / trope hijacks for audio:
-    # Transform 'Hah?', 'Haaah?', 'Haaaaaaaaaaaaah?' into calibrated 5-vowel anime gasp 'Haaaaah?'
-    clean = re.sub(r"(?i)\bh+a+h*\b([?!]*)", r"__MESUGAKI_GASPH__\1", clean)
+    if is_kokoro:
+        # espeak-ng pronounces 'Hah' (hˈɑː), 'Eh' (ˈeɪ), 'Aw' (ˈɔː), 'Zahko' (zˈɑːkəʊ) cleanly
+        clean = re.sub(r"(?i)\bh+a+h*\b([?!]*)", r"__MESUGAKI_GASPH__\1", clean)
+        clean = re.sub(r"(?i)\be+h+\b([?!~]*)", r"Eh\1", clean)
+        clean = re.sub(r"(?i)\ba+w+\b([?!~]*)", r"Aw\1", clean)
+        clean = re.sub(r"(?i)\bp+f+t+\b[—\-]*", "Ugh,", clean)
+        clean = re.sub(r"(?i)\bhm+p+h*\b[—\-]*", "Ugh,", clean)
+        clean = re.sub(r"(?i)\btch+\b[—\-]*", "Ugh,", clean)
+        clean = re.sub(r"\s*[—–]+\s*|\s*--\s*", ", ", clean)
+    else:
+        # Calibrated 5-vowel anime gasp for neural prosody
+        clean = re.sub(r"(?i)\bh+a+h*\b([?!]*)", r"__MESUGAKI_GASPH__\1", clean)
 
     # Protect elongated teasing 'Zaaaaako' (2+ 'a's) before scream normalizer runs
     clean = re.sub(r"(?i)\bza{2,}ko\b", r"__MESUGAKI_ZAKODRAWL__", clean)
 
     # 3. Normalize elongated vowel/consonant screams ('Awwwww' -> 'Aww', 'Nooooo' -> 'Noo')
     clean = re.sub(r"([a-zA-Z])\1{2,}", r"\1\1", clean)
-    clean = clean.replace("__MESUGAKI_GASPH__", "Haaaaah")
-    clean = clean.replace("__MESUGAKI_ZAKODRAWL__", "Zaaaaako")
+    clean = clean.replace("__MESUGAKI_GASPH__", "Hah" if is_kokoro else "Haaaaah")
+    clean = clean.replace("__MESUGAKI_ZAKODRAWL__", "Zako" if is_kokoro else "Zaaaaako")
 
     # 4. Cleanse 'Zako~♡' and all '~♡' variants
     # Cleanly preserve intended punctuation (!, ?, .) without speaking 'tilde' or 'heart'
@@ -55,9 +91,9 @@ def clean_text_for_speech(text: str) -> str:
     clean = re.sub(r"[~♡♥❤💕]", "", clean)
 
     # 5. Phonetic pacing hijacks:
-    # Short 'Zako' -> 'Zacco' (sharp, fast, clipped 'a' instead of sluggish elongated 'aa')
-    # Note: 'Zaaaaako' was safely protected above and won't match \bzako\b!
-    clean = re.sub(r"(?i)\bzako\b", "Zacco", clean)
+    # Keep natural 'Zako' (zˈɑːkəʊ) for Kokoro; clip short 'Zako' -> 'Zacco' only on legacy neural TTS
+    if not is_kokoro:
+        clean = re.sub(r"(?i)\bzako\b", "Zacco", clean)
 
     # 6. Strip single/double/backtick quotes around command names so TTS doesn't say 'quote'
     clean = re.sub(r"['\"`](\w+)['\"`]", r"\1", clean)
@@ -112,35 +148,23 @@ def main():
     if not raw_text.strip():
         return
 
-    text = clean_text_for_speech(raw_text)
+    text = clean_text_for_speech(raw_text, backend="kokoro")
     if not text:
         return
 
-    if not os.path.isfile(MODEL_PATH) or not os.path.isfile(TOKENS_PATH):
+    if not os.path.isfile(MODEL_PATH) or not os.path.isfile(VOICES_PATH):
         return
 
     chunks = split_into_chunks(text)
 
     try:
-        import sherpa_onnx
-        config = sherpa_onnx.OfflineTtsConfig(
-            model=sherpa_onnx.OfflineTtsModelConfig(
-                vits=sherpa_onnx.OfflineTtsVitsModelConfig(
-                    model=MODEL_PATH,
-                    lexicon="",
-                    tokens=TOKENS_PATH,
-                    data_dir=DATA_DIR,
-                ),
-                provider="cpu",
-                num_threads=2,
-            ),
-        )
-        tts = sherpa_onnx.OfflineTts(config)
+        from kokoro_onnx import Kokoro
+        kokoro = Kokoro(MODEL_PATH, VOICES_PATH)
+        voice = resolve_kokoro_voice(KOKORO_VOICE, VOICES_PATH)
         for chunk in chunks:
-            audio = tts.generate(chunk, sid=0, speed=VOICE_SPEED)
-            if audio and len(audio.samples) > 0:
-                samples = np.array(audio.samples, dtype=np.float32)
-                play_audio(samples, audio.sample_rate)
+            samples, sr = kokoro.create(chunk, voice=voice, speed=VOICE_SPEED, lang=KOKORO_LANG)
+            if samples is not None and len(samples) > 0:
+                play_audio(np.asarray(samples, dtype=np.float32), sr)
     except Exception:
         pass
 

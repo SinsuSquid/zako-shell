@@ -4,15 +4,9 @@
 
 ### *"Haaaaah? Did you really trigger another non-zero exit code, Zako~♡?"*
 
-<p align="center">
-  <img src="https://img.shields.io/badge/VRAM-Spent%20on%20Abuse-ff69b4?style=for-the-badge" alt="VRAM Abuse"/>
-  <img src="https://img.shields.io/badge/Productivity-Minus%20100%25-ff1493?style=for-the-badge" alt="Zero Productivity"/>
-  <img src="https://img.shields.io/badge/Exit%20Code-%E2%89%A0%200%20Only-black?style=for-the-badge" alt="Failures Only"/>
-  <img src="https://img.shields.io/badge/Voice%20Roast-Kasane%20Teto%20%2B2-d73a49?style=for-the-badge" alt="Audio Abuse"/>
-</p>
-</div>
-
 ![Haaaaaaah?](zako-preview.gif)
+
+</div>
 
 **An offline, zero-latency Hostile Ergonomics shell hook powered by `Ollama`, `llama.cpp`, and `Kokoro-82M` + Kasane Teto RVC**  
 *Because why should GitHub Copilot politely fix your typos when an AI brat can point, laugh, and audibly roast you in your headphones instead?*

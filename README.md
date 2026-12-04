@@ -2,7 +2,7 @@
 
 # > zako-shell ♡
 
-### *"Haaaaah? Did you really trigger another non-zero exit code, Zako~♡?"*
+### *"Haaaaah? Did you really trigger another non-zero exit code, Zako? Pathetic~♡"*
 
 ![Haaaaaaah?](zako-preview.gif)
 

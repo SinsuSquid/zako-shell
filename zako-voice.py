@@ -10,8 +10,11 @@ import re
 import json
 import tempfile
 import subprocess
+from functools import lru_cache
 import numpy as np
 import soundfile as sf
+
+ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
 # Resolve directories relative to this script
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -110,60 +113,41 @@ def resolve_kokoro_voice(spec: str, voices_path: str = VOICES_PATH):
     return blended / total_w if total_w > 0 else blended
 
 
-def clean_text_for_speech(text: str, backend: str = "edge") -> str:
+def clean_text_for_speech(text: str, backend: str = "kokoro") -> str:
     """
-    Hijack and sanitize LLM raw output for optimal TTS phonetics.
-    Replaces awkward written anime tropes (e.g., 'Haaah?', 'Zako~♡') with
-    crisp, natural phonetics. When backend='kokoro', normalizes elongated vowels
-    and consonant-only interjections so espeak-ng never spells or slurs them.
+    Sanitize LLM output for crisp offline Kokoro-82M / espeak-ng phonetics.
+    Normalizes elongated anime tropes ('Haaaaah?!', 'Zaaaaako~♡', 'Pfft—')
+    while preserving natural 'Zako' pronunciation.
     """
     if not text:
         return ""
 
-    # 1. Strip terminal ANSI color codes and shell formatting
-    ansi_regex = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
-    clean = ansi_regex.sub("", text)
+    # 1. Strip terminal ANSI color codes and avatar prefix
+    clean = ANSI_ESCAPE_RE.sub("", text)
     clean = re.sub(r"^🐟\s*:\s*", "", clean)
 
-    is_kokoro = (backend or "").lower() == "kokoro"
+    # 2. Interjection & punctuation hijacks for natural espeak-ng phonetics
+    clean = re.sub(r"(?i)\bh+a+h*\b([?!]*)", r"__MESUGAKI_GASPH__\1", clean)
+    clean = re.sub(r"(?i)\be+h+\b([?!~]*)", r"Eh\1", clean)
+    clean = re.sub(r"(?i)\ba+w+\b([?!~]*)", r"Aw\1", clean)
+    for interj in (r"p+f+t+", r"hm+p+h*", r"tch+"):
+        clean = re.sub(rf"(?i)\b{interj}\b[—\-]*", "Ugh,", clean)
+    clean = re.sub(r"\s*[—–]+\s*|\s*--\s*", ", ", clean)
 
-    # 2. Specific word / trope hijacks for audio:
-    if is_kokoro:
-        # espeak-ng pronounces 'Hah' (hˈɑː), 'Eh' (ˈeɪ), 'Aw' (ˈɔː), 'Zahko' (zˈɑːkəʊ) cleanly
-        clean = re.sub(r"(?i)\bh+a+h*\b([?!]*)", r"__MESUGAKI_GASPH__\1", clean)
-        clean = re.sub(r"(?i)\be+h+\b([?!~]*)", r"Eh\1", clean)
-        clean = re.sub(r"(?i)\ba+w+\b([?!~]*)", r"Aw\1", clean)
-        clean = re.sub(r"(?i)\bp+f+t+\b[—\-]*", "Ugh,", clean)
-        clean = re.sub(r"(?i)\bhm+p+h*\b[—\-]*", "Ugh,", clean)
-        clean = re.sub(r"(?i)\btch+\b[—\-]*", "Ugh,", clean)
-        clean = re.sub(r"\s*[—–]+\s*|\s*--\s*", ", ", clean)
-    else:
-        # Calibrated 5-vowel anime gasp for neural prosody
-        clean = re.sub(r"(?i)\bh+a+h*\b([?!]*)", r"__MESUGAKI_GASPH__\1", clean)
-
-    # Protect elongated teasing 'Zaaaaako' (2+ 'a's) before scream normalizer runs
-    clean = re.sub(r"(?i)\bza{2,}ko\b", r"__MESUGAKI_ZAKODRAWL__", clean)
-
-    # 3. Normalize elongated vowel/consonant screams ('Awwwww' -> 'Aww', 'Nooooo' -> 'Noo')
+    # Collapse elongated teasing 'Zaaaaako' and repeated scream characters ('Awwwww' -> 'Aww')
+    clean = re.sub(r"(?i)\bza{2,}ko\b", "Zako", clean)
     clean = re.sub(r"([a-zA-Z])\1{2,}", r"\1\1", clean)
-    clean = clean.replace("__MESUGAKI_GASPH__", "Hah" if is_kokoro else "Haaaaah")
-    clean = clean.replace("__MESUGAKI_ZAKODRAWL__", "Zako" if is_kokoro else "Zaaaaako")
+    clean = clean.replace("__MESUGAKI_GASPH__", "Hah")
 
-    # 4. Cleanse 'Zako~♡' and all '~♡' variants
-    # Cleanly preserve intended punctuation (!, ?, .) without speaking 'tilde' or 'heart'
+    # 3. Strip '~♡' decorations while preserving intended punctuation
     clean = re.sub(r"~\s*[♡♥❤💕]+\s*([?!.]*)", r"\1", clean)
     clean = re.sub(r"~\s*([?!.]*)", r"\1", clean)
     clean = re.sub(r"[~♡♥❤💕]", "", clean)
 
-    # 5. Phonetic pacing hijacks:
-    # Keep natural 'Zako' (zˈɑːkəʊ) for Kokoro; clip short 'Zako' -> 'Zacco' only on legacy neural TTS
-    if not is_kokoro:
-        clean = re.sub(r"(?i)\bzako\b", "Zacco", clean)
-
-    # 6. Strip single/double/backtick quotes around command names so TTS doesn't say 'quote'
+    # 4. Strip quotes around command names so TTS doesn't speak 'quote'
     clean = re.sub(r"['\"`](\w+)['\"`]", r"\1", clean)
 
-    # 7. Fix double or awkward punctuation
+    # 5. Normalize spacing and repeated punctuation
     clean = re.sub(r"\s+([,.?!])", r"\1", clean)
     clean = re.sub(r"\.{2,}", ".", clean)
     clean = re.sub(r"\?+", "?", clean)
@@ -227,9 +211,31 @@ def pop_stream_chunk(buf: str, allow_clause_split: bool = False) -> tuple[str | 
     return None, buf
 
 
+_OPENER_PUNCT_DELIM = r"[—–~,!?.…]+\s*"
+
+
+@lru_cache(maxsize=1)
+def _fallback_opener_re() -> re.Pattern:
+    """Build a cached regex matching dictionary opener stems for fallback framing strip."""
+    stems = set()
+    data = load_dictionary()
+    group = data.get("openers", {})
+    entries = group.values() if isinstance(group, dict) else [group]
+    for bucket in list(entries) + [list(CACHED_OPENERS)]:
+        if not isinstance(bucket, list):
+            continue
+        for phrase in bucket:
+            stem = re.sub(r"[~!?.…—–\-\s]+$", "", str(phrase).strip())
+            if len(stem) >= 3:
+                stems.add(re.escape(stem))
+    interjections = r"(?:h+a+h*|e+h+|z+a+k+o+|pfft|tch|hm+p+h*)(?:[—–~,!?.…]+\s*|\s+)"
+    stem_alt = f"(?:{'|'.join(sorted(stems, key=len, reverse=True))}){_OPENER_PUNCT_DELIM}"
+    return re.compile(rf"^(?i)(?:{stem_alt}|{interjections})", flags=re.DOTALL)
+
+
 def strip_body_framing(text: str, opener: str = "", closer: str = "") -> str:
     """Strip echoed leading opener or trailing Zako/~♡ closer from Slot 2 LLM body."""
-    body = re.sub(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])", "", text or "").strip()
+    body = ANSI_ESCAPE_RE.sub("", text or "").strip()
     if not body:
         return ""
 
@@ -237,22 +243,17 @@ def strip_body_framing(text: str, opener: str = "", closer: str = "") -> str:
     if "~♡" in body:
         body = body.split("~♡", 1)[0].strip()
 
-    # 2. Strip echoed opener prefix (with or without space after '—', '~', or punctuation)
+    # 2. Strip echoed opener prefix (selected opener or any dictionary opener stem)
     if opener:
         op_stem = re.sub(r"[~!?.…—–\s]+$", "", opener.strip())
         if body.lower().startswith(opener.strip().lower()):
             body = body[len(opener.strip()):].lstrip(" ,—–~-")
         elif op_stem and len(op_stem) >= 3:
-            m_op = re.match(rf"^(?i){re.escape(op_stem)}(?:[—–~]+\s*|[,~!?.…]+\s*|\s+)(.*)$", body, flags=re.DOTALL)
+            m_op = re.match(rf"^(?i){re.escape(op_stem)}{_OPENER_PUNCT_DELIM}(.*)$", body, flags=re.DOTALL)
             if m_op:
                 body = m_op.group(1).strip()
 
-    # Fallback strip for common standalone mesugaki burst prefixes (including tight 'Pfft—Late')
-    body = re.sub(
-        r"^(?i)(?:h+a+h*[?!]+|e+h+[~?!]+|z+a+k+o+[~♡!?.]*|pfft(?:[—–\-]+|\s+)|tch(?:[—–~]+|\s+)|hm+p+h*(?:[—–~]+|\s+)|wait\.{2,}|yikes[!.]*|seriously[?!]*|dummy[~?!]*|what[?!]+|my,\s*my[~?!]*|too\s+hard[~?!]*|oh,\s*(?:cute|bravo)[~!.]+)\s*",
-        "",
-        body,
-    ).strip()
+    body = _fallback_opener_re().sub("", body).strip()
 
     # Keep only ONE crisp middle sentence burst in 3-slot mode (require space/EOL after punct to keep './solver' intact)
     m_first = re.match(r"^(.+?[.!?]+)(?:\s+|$)", body)

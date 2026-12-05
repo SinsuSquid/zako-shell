@@ -314,7 +314,12 @@ done < <(curl -N -s --max-time "$ZAKO_TIMEOUT" -X POST "$ZAKO_ENDPOINT" \
 
 if [ -n "$RAW_BODY" ] && [ "$RAW_BODY" != "null" ]; then
     if [ "$ZAKO_MODEL_SIZE" != "0.5b" ]; then
-        BODY_CLEAN=$(printf '%s' "${RAW_BODY%%~♡*}" | tr -d '\n\r' | sed -E 's/^([Hh]+a+h*[?!]+|[Ee]+h+[~?!]+|[Zz]+a+k+o+[~♡!?.]*|[Pp]fft([—–-]+|[[:space:]]+)|[Tt]ch([—–~]+|[[:space:]]+)|[Hh]m+p+h*([—–~]+|[[:space:]]+)|[Ww]ait\.{2,}|[Yy]ikes[!.]*|[Ss]eriously[?!]*|[Dd]ummy[~?!]*|[Ww]hat[?!]+|[Mm]y,[[:space:]]*my[~?!]*|[Tt]oo[[:space:]]+hard[~?!]*|[Ee]xcuse[[:space:]]+me[~?!]*|[Gg]ood[[:space:]]+grief[~!.]*|[Hh]ow[[:space:]]+tragic[~!.]*|[Ww]hoa[.…]*|[Hh]ehe[~!.]*|[Oo]opsie[~!.]*|[Aa]w+[~?!]*|[Rr]eally[[:space:]]+now[~?!]*|[Oo]h,[[:space:]]*(cute|bravo)[~!.]+)[[:space:]]*//; s/[[:space:],;:-]+[Zz]+a+k+o+[~♡!?.[:space:]]*$//; s/^[[:space:]]+|[[:space:]]+$//g')
+        BODY_RAW=$(printf '%s' "${RAW_BODY%%~♡*}" | tr -d '\n\r')
+        OP_STEM="${PICKED_OPENER%%[?!.~…—–]*}"
+        if [ -n "$OP_STEM" ] && [[ "${BODY_RAW,,}" == "${OP_STEM,,}"* ]]; then
+            BODY_RAW=$(printf '%s' "${BODY_RAW:${#OP_STEM}}" | sed -E 's/^[?!.,~…—–[:space:]-]+//')
+        fi
+        BODY_CLEAN=$(printf '%s' "$BODY_RAW" | sed -E 's/^([Hh]+a+h*[?!]+|[Ee]+h+[~?!]+|[Zz]+a+k+o+[~♡!?.]*|[Pp]fft([—–-]+|[[:space:]]+)|[Tt]ch([—–~]+|[[:space:]]+)|[Hh]m+p+h*([—–~]+|[[:space:]]+)|[Ww]ait\.{2,}|[Oo]h,[[:space:]]*[[:alpha:]]+[~!.]+)[[:space:]]*//; s/[[:space:],;:-]+[Zz]+a+k+o+[~♡!?.[:space:]]*$//; s/^[[:space:]]+|[[:space:]]+$//g')
         [ -n "$BODY_CLEAN" ] && [[ "${BODY_CLEAN: -1}" != [.!?] ]] && BODY_CLEAN="${BODY_CLEAN}."
         RESPONSE="${PICKED_OPENER} ${BODY_CLEAN} ${PICKED_CLOSER}"
         [ "$PRINTED_HEADER" -eq 1 ] && printf "%s %s\033[0m\n" "$BODY_CLEAN" "$PICKED_CLOSER"

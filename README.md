@@ -161,6 +161,7 @@ Tune your abuse parameters using environment variables in your shell profile (`~
 | `ZAKO_RVC_PITCH` | `5` | Semitones to shift pitch (default `+5`, dynamically scales to `+4`/`+7` on crashes & streaks) |
 | `ZAKO_INDEX_RATE` | `0.65` | Teto timbre retrieval strength, 0-1 (higher = more Teto, lower = clearer words) |
 | `ZAKO_RVC_METHOD` | `rmvpe` | Pitch extraction algorithm (default `rmvpe` for studio quality; `pm` for ultra-fast) |
+| `ZAKO_DICTIONARY` | `zako-dictionary.json` | Categorized Opener & Closer presets for instant 3-slot playback |
 
 ---
 
@@ -222,9 +223,11 @@ Run both Ollama and the Voice Daemon as persistent user services (`~/.config/sys
 mkdir -p ~/.config/systemd/user
 cp zako-daemon.service zako-voice.service ~/.config/systemd/user/
 
-# Reload & enable both services on boot
+# Reload & enable LLM daemon on boot (and optionally zako-voice if you want audio)
 systemctl --user daemon-reload
-systemctl --user enable --now zako-daemon zako-voice
+systemctl --user enable --now zako-daemon
+# Optional: enable persistent voice daemon too (automatically pulls zako-daemon):
+# systemctl --user enable --now zako-voice
 ```
 
 Managing the services:

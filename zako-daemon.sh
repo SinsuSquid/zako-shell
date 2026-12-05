@@ -55,8 +55,6 @@ detect_voice_python() {
         echo "$ZAKO_PYTHON"
     elif [ -x "$SCRIPT_DIR/.venv/bin/python" ]; then
         echo "$SCRIPT_DIR/.venv/bin/python"
-    elif [ "$ENABLE_RVC" = "1" ] && [ -x "$SCRIPT_DIR/../Open-LLM-VTuber_RVC/.venv/bin/python" ]; then
-        echo "$SCRIPT_DIR/../Open-LLM-VTuber_RVC/.venv/bin/python"
     else
         command -v python3 || echo "python3"
     fi
@@ -150,12 +148,15 @@ status_voice_daemon() {
         rvc_method=$(echo "$health" | jq -r '.rvc_method // empty' 2>/dev/null || echo "")
         local tts_engine
         tts_engine=$(echo "$health" | jq -r '.tts_backend // "kokoro-82m"' 2>/dev/null || echo "kokoro-82m")
+        local cached_openers tpad_ms
+        cached_openers=$(echo "$health" | jq -r '.cached_openers // 0' 2>/dev/null || echo "0")
+        tpad_ms=$(echo "$health" | jq -r '.rvc_tpad_ms // 200' 2>/dev/null || echo "200")
 
         echo "zako-voice-daemon is running at http://127.0.0.1:$VOICE_PORT ♡"
         if [ "$rvc_on" = "true" ]; then
-            echo "  Voice Engine: $tts_engine + Kasane Teto ONNX (pitch +$rvc_pitch, method: $rvc_method) 🥖"
+            echo "  Voice Engine: $tts_engine + Kasane Teto ONNX (pitch +$rvc_pitch, method: $rvc_method, t_pad: ${tpad_ms}ms, cached: $cached_openers clips) 🥖"
         else
-            echo "  Voice Engine: $tts_engine 🤖"
+            echo "  Voice Engine: $tts_engine (cached: $cached_openers clips) 🤖"
         fi
     else
         if [ -f "$VOICE_PID_FILE" ] && kill -0 "$(cat "$VOICE_PID_FILE")" 2>/dev/null; then
@@ -431,11 +432,12 @@ case "$ACTION" in
         run_foreground
         ;;
     *)
-        echo "Usage: $0 {start|stop|restart|status|warmup|cache-build|voice-start|voice-stop|voice-status|voice-restart|run} [--voice] [--rvc] [--pitch=<n>] [--index-rate=<0-1>] [--method=pm|rmvpe|harvest]"
+        echo "Usage: $0 {start|stop|restart|status|warmup|cache-build|voice-start|voice-stop|voice-status|voice-restart|run} [--voice] [--rvc] [--pitch=<n>] [--pitches=<a,b>] [--index-rate=<0-1>] [--method=pm|rmvpe|harvest]"
         echo "Options:"
         echo "  --voice, --with-voice         Start persistent voice daemon alongside LLM backend"
         echo "  --rvc                         Enable RVC voice conversion (Kasane Teto)"
         echo "  --pitch=<n>                   RVC pitch shift semitones (default: 5)"
+        echo "  --pitches=<a,b>               Pitches to bake during cache-build (default: 5,7)"
         echo "  --index-rate=<0-1>            Teto timbre retrieval strength (default: 0.65)"
         echo "  --method=<pm|rmvpe|harvest>   Pitch extraction algorithm (default: rmvpe)"
         echo "Environment variables: BACKEND=ollama|llama.cpp, ZAKO_MODEL=zako-tease, ZAKO_RVC=1, ZAKO_RVC_PITCH=5, ZAKO_INDEX_RATE=0.65, ZAKO_RVC_METHOD=rmvpe"

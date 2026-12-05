@@ -174,12 +174,10 @@ class VoiceServer:
         try:
             import onnxruntime as ort
             import faiss
-            from infer_rvc_python.lib.audio import load_audio
             from infer_rvc_python.root_pipe import VC, bh, ah
             from infer_rvc_python.main import load_hu_bert, Config
             from infer_rvc_python.lib.rmvpe import RMVPE
 
-            self.load_audio = load_audio
             self.bh = bh
             self.ah = ah
 
@@ -488,7 +486,7 @@ class VoiceServer:
 
     @staticmethod
     def _finalize_roast_text(raw_text: str) -> str:
-        raw = re.sub(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])", "", raw_text).strip()
+        raw = zako_voice.ANSI_ESCAPE_RE.sub("", raw_text).strip()
         if not raw:
             return ""
         if "~♡" in raw:
@@ -528,7 +526,7 @@ class VoiceServer:
         eff_index = index_rate if index_rate is not None else INDEX_RATE
         with self.lock:
             # Strip ANSI and avatar header if present, preserving original casing & 'Zako'
-            raw_text = re.sub(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])", "", text)
+            raw_text = zako_voice.ANSI_ESCAPE_RE.sub("", text)
             raw_text = re.sub(r"^🐟\s*:\s*", "", raw_text).strip()
             chunks = zako_voice.split_into_chunks(raw_text)
 

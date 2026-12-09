@@ -48,14 +48,17 @@ git: 'psh' is not a git command. See 'git --help'.
 
 ### ⚡ One-Command Automated Setup
 
-The fastest way to get completely insulted:
+The fastest way to get completely insulted (`./install.sh` installs a standalone runtime into `~/.local/share/zako-shell` and symlinks `~/.local/bin/zako.sh`, so you can safely delete the cloned repository afterward):
 
 ```bash
-# Automated interactive installation (hook symlink + shell injection + model setup):
+# Automated interactive installation (standalone copy + symlink + shell hook + model setup):
 ./install.sh
 
 # Or full-featured setup with voice synthesis & systemd user services:
 ./install.sh --with-voice --systemd
+
+# Custom install directory / target shell / model scale:
+./install.sh --install-dir=~/.local/share/zako-shell --shell=all --model=3b
 
 # Preview everything without modifying anything:
 ./install.sh --dry-run
@@ -155,12 +158,16 @@ Tune your abuse parameters using environment variables in your shell profile (`~
 | `ZAKO_ENDPOINT` | `http://127.0.0.1:11434/v1/chat/completions` | Local inference API endpoint |
 | `ZAKO_TIMEOUT` | `5.0` | Max seconds before giving up (prevents prompt lags) |
 | `ZAKO_BACKEND` | `ollama` | Backend engine (`ollama` or `llama.cpp`) |
+| `ZAKO_MEMORY` | `1` | Short-term streak & repeat failure tracking (`1` = enabled) |
 | `ZAKO_VOICE` | `0` | Enable audible Hostile Ergonomics (`1` = enabled) |
-| `ZAKO_VOICE_SPEED` | `0.92` | Kokoro speech playback rate multiplier |
-| `ZAKO_RVC` | `1` | Enable RVC voice conversion (`KasaneTeto.onnx`) |
+| `ZAKO_VOICE_PORT` | `11435` | Local `zako-voice-daemon` HTTP port |
+| `ZAKO_KOKORO_SPEED` | `0.92` | Kokoro speech playback rate multiplier (`ZAKO_VOICE_SPEED` fallback in `zako-voice.py`) |
+| `ZAKO_KOKORO_THREADS` | `6` | CPU threads for Kokoro ONNX inference |
+| `ZAKO_RVC` | `1` (daemon) / `0` (`zako-daemon.sh`) | Enable RVC voice conversion (`KasaneTeto.onnx`; pass `--rvc` or `ZAKO_RVC=1` with `zako-daemon.sh`) |
 | `ZAKO_RVC_PITCH` | `5` | Semitones to shift pitch (default `+5`, dynamically scales to `+4`/`+7` on crashes & streaks) |
 | `ZAKO_INDEX_RATE` | `0.65` | Teto timbre retrieval strength, 0-1 (higher = more Teto, lower = clearer words) |
-| `ZAKO_RVC_METHOD` | `rmvpe` | Pitch extraction algorithm (default `rmvpe` for studio quality; `pm` for ultra-fast) |
+| `ZAKO_RVC_METHOD` | `rmvpe` | Pitch extraction algorithm (`rmvpe` requires `rmvpe.pt`, or use `pm` / `harvest`) |
+| `ZAKO_RVC_TPAD_MS` | `200` | RVC reflection padding in milliseconds |
 | `ZAKO_DICTIONARY` | `zako-dictionary.json` | Categorized Opener & Closer presets for instant 3-slot playback |
 
 ---
@@ -188,7 +195,8 @@ curl -L -o voices/kokoro/kokoro-v1.0.onnx "https://github.com/thewh1teagle/kokor
 curl -L -o voices/KasaneTeto.onnx "https://huggingface.co/SinsuSquid/Kasane-Teto-UTAU-RVC-v2/resolve/main/KasaneTeto.onnx"
 curl -L -o voices/KasaneTeto.index "https://huggingface.co/SinsuSquid/Kasane-Teto-UTAU-RVC-v2/resolve/main/KasaneTeto.index"
 
-# Pre-bake Zako Dictionary audio cache (+5, +7) into voices/cache/ for ~40ms instant playback:
+# Pre-bake Zako Dictionary audio cache (+5, +7) into voices/cache/ for ~40ms instant playback
+# (Uses rmvpe.pt by default; pass --method=pm if rmvpe.pt is not present):
 ./zako-daemon.sh cache-build
 ```
 
@@ -217,7 +225,7 @@ To eliminate model cold-start delays, manage the voice daemon via `zako-daemon.s
 *(When `zako-daemon` + `zako-voice` are running, `zako.sh` streams via `/roast` with a frozen Ollama KV-cache prefix and pre-baked `voices/cache/` clips for **~40–60 ms Time-to-First-Audio**; if stopped, it falls back seamlessly to direct background playback!)*
 
 ### 4. Running as Systemd User Services (Auto-Start on Boot):
-Run both Ollama and the Voice Daemon as persistent user services (`~/.config/systemd/user/`):
+Run both Ollama and the Voice Daemon as persistent user services (`~/.config/systemd/user/`). `./install.sh --systemd` configures and enables these automatically; if installing manually, copy the templates and adjust `%h/Projects/zako-shell` to match your install path:
 ```bash
 # Copy unit files
 mkdir -p ~/.config/systemd/user
@@ -287,23 +295,24 @@ end
 
 ## 🧹 Uninstallation ("Ragequitting Already, Zako~♡?")
 
-Had enough of having your mistakes audibly and textually mocked? To restore your boring, quiet terminal:
+Had enough of having your mistakes audibly and textually mocked? If you deleted the cloned directory after installing, simply run `~/.local/share/zako-shell/uninstall.sh` or clone the repo again and run `./uninstall.sh` — it automatically detects standalone, custom (`--install-dir`), and legacy in-place installs:
 
 ```bash
-# Interactive uninstallation (prompts before deleting models / venv):
+# Interactive uninstallation (auto-detects install, prompts before deleting models / .venv):
 ./uninstall.sh
 
-# Or full clean purge (services, symlink, shell hooks, Ollama models, and venv):
+# Full clean purge (services, symlink, shell hooks, Ollama models, install dir, and .venv):
 ./uninstall.sh --all
 
-# Preview what would be removed without modifying anything:
+# Preview what would be detected and removed without modifying anything:
 ./uninstall.sh --dry-run
 ```
 
 The script automatically:
-1. Stops and disables systemd user services (`zako-daemon`, `zako-voice`)
-2. Terminates running background daemons and cleans up PID / log files
-3. Removes the hook binary symlink (`~/.local/bin/zako.sh`)
-4. Safely removes hook blocks from `~/.bashrc`, `~/.zshrc`, and `~/.config/fish/config.fish` (with automatic timestamped backups!)
-5. Optionally purges custom Ollama models (`zako-tease*`) and the voice environment (`.venv`)
+1. Detects installed locations via `~/.local/bin/zako.sh`, systemd unit files, `~/.local/share/zako-shell`, and the current directory
+2. Stops and disables systemd user services (`zako-daemon`, `zako-voice`)
+3. Terminates running background daemons and cleans up `/tmp` PID, log, and streak state files
+4. Removes the hook binary symlink (`~/.local/bin/zako.sh`)
+5. Safely removes hook blocks from `~/.bashrc`, `~/.bash_profile`, `~/.zshrc`, and `~/.config/fish/config.fish` (with automatic timestamped backups!)
+6. Optionally purges custom Ollama models (`zako-tease*`), the standalone install directory, and `.venv`/voice assets (`--purge-models`/`--keep-models`, `--purge-venv`/`--keep-venv`; never deletes a `.git` repository)
 

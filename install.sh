@@ -33,6 +33,20 @@ MODEL_CHOICE="3b"
 SETUP_MODEL=1
 SETUP_VOICE=0
 SETUP_SYSTEMD=0
+INSTALL_DIR="${ZAKO_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/zako-shell}"
+
+normalize_path() {
+    local p="$1"
+    if [[ "$p" == "~" ]]; then
+        p="$HOME"
+    elif [[ "$p" == "~/"* ]]; then
+        p="$HOME/${p#~/}"
+    fi
+    if [[ "$p" != /* ]]; then
+        p="$(pwd)/$p"
+    fi
+    printf '%s\n' "${p%/}"
+}
 
 usage() {
     echo -e "${BOLD}zako-shell ♡ Automated Installation Script${RESET}
@@ -42,6 +56,8 @@ ${BOLD}Usage:${RESET}
 
 ${BOLD}Options:${RESET}
   -y, --yes, --force        Non-interactive mode (use defaults without confirmation prompts)
+  --install-dir=<path>, --prefix=<path>
+                            Standalone install directory (default: ~/.local/share/zako-shell)
   --shell=<bash|zsh|fish|all>
                             Target shell for hook injection (default: auto-detect from \$SHELL)
   --model=<3b|1.5b|0.5b|none>
@@ -63,6 +79,17 @@ while [ $# -gt 0 ]; do
             ;;
         --dry-run)
             DRY_RUN=1
+            ;;
+        --install-dir=*|--prefix=*)
+            INSTALL_DIR="${1#*=}"
+            ;;
+        --install-dir|--prefix)
+            shift
+            if [ $# -eq 0 ]; then
+                echo -e "${RED}Missing value for install directory option.${RESET}" >&2
+                exit 1
+            fi
+            INSTALL_DIR="$1"
             ;;
         --shell=*)
             TARGET_SHELL="${1#*=}"
@@ -98,6 +125,8 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+
+INSTALL_DIR="$(normalize_path "$INSTALL_DIR")"
 
 cat << "EOF"
   ┌─────────────────────────────────────────────────────────────┐
@@ -170,21 +199,126 @@ if [ -f "$SCRIPT_DIR/zako-daemon.sh" ] && [ ! -x "$SCRIPT_DIR/zako-daemon.sh" ];
 fi
 
 # ==============================================================================
-# STEP 2: Install Hook Binary Symlink (~/.local/bin/zako.sh)
+# STEP 2: Install Standalone Runtime & Hook Symlink (~/.local/bin/zako.sh)
 # ==============================================================================
 echo ""
-log_step "2/5" "Setting up hook binary symlink..."
+log_step "2/5" "Installing standalone runtime into $INSTALL_DIR and setting up symlink..."
 
 BIN_DIR="$HOME/.local/bin"
 TARGET_LINK="$BIN_DIR/zako.sh"
 
+relocate_copied_venv() {
+    local old_venv="$1"
+    local new_venv="$2"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$old_venv" "$new_venv" << 'PYEOF'
+import os, sys
+
+old_venv, new_venv = sys.argv[1], sys.argv[2]
+candidates = []
+pyvenv_cfg = os.path.join(new_venv, "pyvenv.cfg")
+if os.path.isfile(pyvenv_cfg):
+    candidates.append(pyvenv_cfg)
+bin_dir = os.path.join(new_venv, "bin")
+if os.path.isdir(bin_dir):
+    for name in os.listdir(bin_dir):
+        p = os.path.join(bin_dir, name)
+        if os.path.isfile(p) and not os.path.islink(p):
+            candidates.append(p)
+
+for path in candidates:
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+        if b"\x00" in raw:
+            continue
+        text = raw.decode("utf-8", errors="ignore")
+        if old_venv in text:
+            updated = text.replace(old_venv, new_venv)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(updated)
+    except OSError:
+        pass
+PYEOF
+    fi
+}
+
 if [ "$DRY_RUN" -eq 1 ]; then
+    if [ "$SCRIPT_DIR" != "$INSTALL_DIR" ]; then
+        log_info "[Dry-Run] Would install runtime scripts, Modelfiles, and assets into $INSTALL_DIR"
+        if [ -d "$SCRIPT_DIR/.venv" ] && [ ! -d "$INSTALL_DIR/.venv" ] && [ "$SETUP_VOICE" -eq 0 ]; then
+            log_info "[Dry-Run] Would migrate existing .venv to $INSTALL_DIR/.venv"
+        fi
+    else
+        log_info "[Dry-Run] Running directly from install directory $INSTALL_DIR"
+    fi
     log_info "[Dry-Run] Would create directory $BIN_DIR"
-    log_info "[Dry-Run] Would symlink $SCRIPT_DIR/zako.sh -> $TARGET_LINK"
+    log_info "[Dry-Run] Would symlink $INSTALL_DIR/zako.sh -> $TARGET_LINK"
 else
+    mkdir -p "$INSTALL_DIR"
+    CANON_INSTALL_DIR="$(cd -P "$INSTALL_DIR" && pwd)"
+
+    if [ "$SCRIPT_DIR" != "$CANON_INSTALL_DIR" ]; then
+        CORE_EXECS=(zako.sh zako-daemon.sh zako-voice-daemon.py zako-voice.py uninstall.sh)
+        CORE_DATA=(zako-dictionary.json zako-daemon.service zako-voice.service)
+
+        for f in "${CORE_EXECS[@]}"; do
+            if [ -f "$SCRIPT_DIR/$f" ]; then
+                cp -f "$SCRIPT_DIR/$f" "$INSTALL_DIR/$f"
+                chmod +x "$INSTALL_DIR/$f"
+            fi
+        done
+
+        for f in "${CORE_DATA[@]}"; do
+            if [ -f "$SCRIPT_DIR/$f" ]; then
+                cp -f "$SCRIPT_DIR/$f" "$INSTALL_DIR/$f"
+            fi
+        done
+
+        if [ -d "$SCRIPT_DIR/Modelfiles" ]; then
+            mkdir -p "$INSTALL_DIR/Modelfiles"
+            cp -a "$SCRIPT_DIR/Modelfiles/." "$INSTALL_DIR/Modelfiles/"
+        fi
+
+        if [ -f "$SCRIPT_DIR/rmvpe.pt" ]; then
+            cp -u "$SCRIPT_DIR/rmvpe.pt" "$INSTALL_DIR/rmvpe.pt" 2>/dev/null || cp -f "$SCRIPT_DIR/rmvpe.pt" "$INSTALL_DIR/rmvpe.pt"
+        fi
+
+        if [ -d "$SCRIPT_DIR/voices" ]; then
+            mkdir -p "$INSTALL_DIR/voices"
+            cp -au "$SCRIPT_DIR/voices/." "$INSTALL_DIR/voices/" 2>/dev/null || cp -a "$SCRIPT_DIR/voices/." "$INSTALL_DIR/voices/"
+        fi
+
+        if [ -d "$SCRIPT_DIR/models" ]; then
+            mkdir -p "$INSTALL_DIR/models"
+            cp -au "$SCRIPT_DIR/models/." "$INSTALL_DIR/models/" 2>/dev/null || cp -a "$SCRIPT_DIR/models/." "$INSTALL_DIR/models/"
+        fi
+
+        if [ -d "$SCRIPT_DIR/.venv" ] && [ ! -d "$INSTALL_DIR/.venv" ] && [ "$SETUP_VOICE" -eq 0 ]; then
+            log_info "Migrating existing .venv into $INSTALL_DIR/.venv..."
+            cp -a "$SCRIPT_DIR/.venv" "$INSTALL_DIR/.venv"
+            relocate_copied_venv "$SCRIPT_DIR/.venv" "$INSTALL_DIR/.venv"
+            log_ok "Migrated .venv to $INSTALL_DIR/.venv"
+        fi
+
+        cat > "$INSTALL_DIR/.zako-install-meta" << META_EOF
+INSTALL_DIR=$CANON_INSTALL_DIR
+SOURCE_DIR=$SCRIPT_DIR
+INSTALLED_AT=$(date -Iseconds)
+META_EOF
+        log_ok "Installed standalone runtime into $INSTALL_DIR"
+    else
+        cat > "$INSTALL_DIR/.zako-install-meta" << META_EOF
+INSTALL_DIR=$CANON_INSTALL_DIR
+SOURCE_DIR=$SCRIPT_DIR
+INSTALLED_AT=$(date -Iseconds)
+META_EOF
+        log_ok "Using existing directory $INSTALL_DIR"
+    fi
+
     mkdir -p "$BIN_DIR"
-    ln -sf "$SCRIPT_DIR/zako.sh" "$TARGET_LINK"
-    log_ok "Symlinked $SCRIPT_DIR/zako.sh -> $TARGET_LINK"
+    ln -sf "$INSTALL_DIR/zako.sh" "$TARGET_LINK"
+    log_ok "Symlinked $INSTALL_DIR/zako.sh -> $TARGET_LINK"
 fi
 
 # Check if ~/.local/bin is in PATH
@@ -221,7 +355,7 @@ install_bash_hook() {
         fi
     fi
 
-    if grep -qE "zako\.sh|_zako_precmd|# >>> zako-shell >>>" "$rc_file" 2>/dev/null; then
+    if grep -qE "zako\.sh|_zako_precmd|zako_hook|# >>> zako-shell >>>" "$rc_file" 2>/dev/null; then
         log_ok "Bash hook already present in $rc_file (skipping)."
         return 0
     fi
@@ -387,13 +521,17 @@ else
 
             target_base="qwen2.5:$MODEL_CHOICE"
             target_model="zako-tease"
-            modelfile="$SCRIPT_DIR/Modelfiles/Modelfile.1.5b"
+            modelfile_rel="Modelfiles/Modelfile.1.5b"
             if [ "$MODEL_CHOICE" = "3b" ]; then
                 target_model="zako-tease:3b"
-                modelfile="$SCRIPT_DIR/Modelfiles/Modelfile.3b"
+                modelfile_rel="Modelfiles/Modelfile.3b"
             elif [ "$MODEL_CHOICE" = "0.5b" ]; then
                 target_model="zako-tease:0.5b"
-                modelfile="$SCRIPT_DIR/Modelfiles/Modelfile.0.5b"
+                modelfile_rel="Modelfiles/Modelfile.0.5b"
+            fi
+            modelfile="$INSTALL_DIR/$modelfile_rel"
+            if [ ! -f "$modelfile" ]; then
+                modelfile="$SCRIPT_DIR/$modelfile_rel"
             fi
 
             if [ "$DRY_RUN" -eq 1 ]; then
@@ -429,30 +567,30 @@ log_step "5/5" "Configuring optional services..."
 
 # Voice environment
 if [ "$SETUP_VOICE" -eq 1 ]; then
-    log_info "Setting up Python voice environment (.venv)..."
+    log_info "Setting up Python voice environment ($INSTALL_DIR/.venv)..."
     if [ "$DRY_RUN" -eq 1 ]; then
-        log_info "[Dry-Run] Would create .venv, download Kokoro weights, and offer to pre-bake Zako Dictionary audio cache"
+        log_info "[Dry-Run] Would create $INSTALL_DIR/.venv, download Kokoro weights, and offer to pre-bake Zako Dictionary audio cache"
     else
         if command -v uv >/dev/null 2>&1; then
-            uv venv --python 3.10 "$SCRIPT_DIR/.venv" || uv venv "$SCRIPT_DIR/.venv"
-            uv pip install --python "$SCRIPT_DIR/.venv" soundfile numpy "setuptools<82" "librosa>=0.10" infer-rvc-python kokoro-onnx onnxruntime
+            uv venv --python 3.10 "$INSTALL_DIR/.venv" || uv venv "$INSTALL_DIR/.venv"
+            uv pip install --python "$INSTALL_DIR/.venv" soundfile numpy "setuptools<82" "librosa>=0.10" infer-rvc-python kokoro-onnx onnxruntime
         elif command -v python3 >/dev/null 2>&1; then
-            python3 -m venv "$SCRIPT_DIR/.venv"
-            "$SCRIPT_DIR/.venv/bin/pip" install --upgrade pip
-            "$SCRIPT_DIR/.venv/bin/pip" install soundfile numpy "setuptools<82" "librosa>=0.10" infer-rvc-python kokoro-onnx onnxruntime
+            python3 -m venv "$INSTALL_DIR/.venv"
+            "$INSTALL_DIR/.venv/bin/pip" install --upgrade pip
+            "$INSTALL_DIR/.venv/bin/pip" install soundfile numpy "setuptools<82" "librosa>=0.10" infer-rvc-python kokoro-onnx onnxruntime
         else
-            log_warn "python3 not found; could not create .venv."
+            log_warn "python3 not found; could not create $INSTALL_DIR/.venv."
         fi
-        mkdir -p "$SCRIPT_DIR/voices/kokoro"
-        if [ ! -f "$SCRIPT_DIR/voices/kokoro/voices-v1.0.bin" ]; then
-            curl -L -sSf -o "$SCRIPT_DIR/voices/kokoro/voices-v1.0.bin" "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin" || log_warn "Could not download Kokoro voices-v1.0.bin"
+        mkdir -p "$INSTALL_DIR/voices/kokoro"
+        if [ ! -f "$INSTALL_DIR/voices/kokoro/voices-v1.0.bin" ]; then
+            curl -L -sSf -o "$INSTALL_DIR/voices/kokoro/voices-v1.0.bin" "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin" || log_warn "Could not download Kokoro voices-v1.0.bin"
         fi
-        if [ ! -f "$SCRIPT_DIR/voices/kokoro/kokoro-v1.0.onnx" ]; then
-            curl -L -sSf -o "$SCRIPT_DIR/voices/kokoro/kokoro-v1.0.onnx" "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx" || log_warn "Could not download Kokoro kokoro-v1.0.onnx"
+        if [ ! -f "$INSTALL_DIR/voices/kokoro/kokoro-v1.0.onnx" ]; then
+            curl -L -sSf -o "$INSTALL_DIR/voices/kokoro/kokoro-v1.0.onnx" "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx" || log_warn "Could not download Kokoro kokoro-v1.0.onnx"
         fi
-        log_ok "Voice environment prepared in $SCRIPT_DIR/.venv."
+        log_ok "Voice environment prepared in $INSTALL_DIR/.venv."
 
-        if [ -f "$SCRIPT_DIR/zako-dictionary.json" ] && [ -f "$SCRIPT_DIR/voices/kokoro/kokoro-v1.0.onnx" ] && [ -f "$SCRIPT_DIR/voices/KasaneTeto.onnx" ]; then
+        if [ -f "$INSTALL_DIR/zako-dictionary.json" ] && [ -f "$INSTALL_DIR/voices/kokoro/kokoro-v1.0.onnx" ] && [ -f "$INSTALL_DIR/voices/KasaneTeto.onnx" ]; then
             BUILD_CACHE=0
             if [ "$NON_INTERACTIVE" -eq 1 ]; then
                 BUILD_CACHE=1
@@ -464,9 +602,9 @@ if [ "$SETUP_VOICE" -eq 1 ]; then
             fi
             if [ "$BUILD_CACHE" -eq 1 ]; then
                 log_info "Building Zako Dictionary Teto RVC audio cache..."
-                "$SCRIPT_DIR/zako-daemon.sh" cache-build || log_warn "Dictionary cache build failed (daemon will still auto-cache in background)."
+                "$INSTALL_DIR/zako-daemon.sh" cache-build || log_warn "Dictionary cache build failed (daemon will still auto-cache in background)."
             else
-                log_info "Skipped audio cache pre-bake (run './zako-daemon.sh cache-build' anytime)."
+                log_info "Skipped audio cache pre-bake (run '$INSTALL_DIR/zako-daemon.sh cache-build' anytime)."
             fi
         fi
     fi
@@ -475,37 +613,52 @@ else
 fi
 
 # Systemd user services
+SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+write_systemd_units() {
+    mkdir -p "$SYSTEMD_USER_DIR"
+
+    local voice_src="$INSTALL_DIR/zako-voice.service"
+    [ -f "$voice_src" ] || voice_src="$SCRIPT_DIR/zako-voice.service"
+    if [ -f "$voice_src" ]; then
+        sed "s|%h/Projects/zako-shell|$INSTALL_DIR|g" "$voice_src" > "$SYSTEMD_USER_DIR/zako-voice.service"
+        log_ok "Installed $SYSTEMD_USER_DIR/zako-voice.service"
+    fi
+
+    local daemon_src="$INSTALL_DIR/zako-daemon.service"
+    [ -f "$daemon_src" ] || daemon_src="$SCRIPT_DIR/zako-daemon.service"
+    if [ -f "$daemon_src" ]; then
+        if [ -x "$OLLAMA_BIN" ]; then
+            sed -e "s|%h/.local/bin/ollama|$OLLAMA_BIN|g" \
+                -e "s|%h/Projects/zako-shell|$INSTALL_DIR|g" \
+                "$daemon_src" > "$SYSTEMD_USER_DIR/zako-daemon.service"
+        else
+            sed "s|%h/Projects/zako-shell|$INSTALL_DIR|g" \
+                "$daemon_src" > "$SYSTEMD_USER_DIR/zako-daemon.service"
+        fi
+        log_ok "Installed $SYSTEMD_USER_DIR/zako-daemon.service"
+    fi
+}
+
 if [ "$SETUP_SYSTEMD" -eq 1 ]; then
-    SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
     if [ "$DRY_RUN" -eq 1 ]; then
-        log_info "[Dry-Run] Would install and enable systemd user units in $SYSTEMD_USER_DIR"
+        log_info "[Dry-Run] Would install and enable systemd user units in $SYSTEMD_USER_DIR pointing to $INSTALL_DIR"
     else
-        mkdir -p "$SYSTEMD_USER_DIR"
-        
-        # Customize zako-voice.service with dynamic SCRIPT_DIR
-        if [ -f "$SCRIPT_DIR/zako-voice.service" ]; then
-            sed "s|%h/Projects/zako-shell|$SCRIPT_DIR|g" "$SCRIPT_DIR/zako-voice.service" > "$SYSTEMD_USER_DIR/zako-voice.service"
-            log_ok "Installed $SYSTEMD_USER_DIR/zako-voice.service"
-        fi
-
-        # Install zako-daemon.service (substitute dynamic SCRIPT_DIR and ollama path)
-        if [ -f "$SCRIPT_DIR/zako-daemon.service" ]; then
-            if [ -x "$OLLAMA_BIN" ]; then
-                sed -e "s|%h/.local/bin/ollama|$OLLAMA_BIN|g" \
-                    -e "s|%h/Projects/zako-shell|$SCRIPT_DIR|g" \
-                    "$SCRIPT_DIR/zako-daemon.service" > "$SYSTEMD_USER_DIR/zako-daemon.service"
-            else
-                sed "s|%h/Projects/zako-shell|$SCRIPT_DIR|g" \
-                    "$SCRIPT_DIR/zako-daemon.service" > "$SYSTEMD_USER_DIR/zako-daemon.service"
-            fi
-            log_ok "Installed $SYSTEMD_USER_DIR/zako-daemon.service"
-        fi
-
+        write_systemd_units
         if command -v systemctl >/dev/null 2>&1; then
             systemctl --user daemon-reload
             systemctl --user enable --now zako-daemon zako-voice 2>/dev/null || true
             log_ok "Enabled and started systemd user units."
         fi
+    fi
+elif [ -f "$SYSTEMD_USER_DIR/zako-daemon.service" ] || [ -f "$SYSTEMD_USER_DIR/zako-voice.service" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+        log_info "[Dry-Run] Would update existing systemd user units in $SYSTEMD_USER_DIR to point to $INSTALL_DIR"
+    else
+        write_systemd_units
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl --user daemon-reload 2>/dev/null || true
+        fi
+        log_ok "Migrated existing systemd user units to $INSTALL_DIR."
     fi
 else
     log_info "Systemd background units skipped (enable anytime with './install.sh --systemd')."
@@ -522,6 +675,11 @@ else
     echo -e "${GREEN}${BOLD}  zako-shell has been installed successfully! ♡${RESET}"
 fi
 echo -e "${GREEN}${BOLD}================================================================${RESET}"
+echo ""
+echo -e "${CYAN}${BOLD}Installed location:${RESET} ${BOLD}$INSTALL_DIR${RESET}"
+if [ "$SCRIPT_DIR" != "$INSTALL_DIR" ]; then
+    echo -e "  ${GREEN}✔${RESET} Standalone install complete — you may safely remove this source directory ($SCRIPT_DIR)."
+fi
 echo ""
 echo -e "${CYAN}${BOLD}To activate zako-shell immediately in your current terminal session, run:${RESET}"
 case "$chosen_shell" in

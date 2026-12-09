@@ -32,6 +32,20 @@ PURGE_MODELS=0
 KEEP_MODELS=0
 PURGE_VENV=0
 KEEP_VENV=0
+EXPLICIT_INSTALL_DIR=""
+
+normalize_path() {
+    local p="$1"
+    if [[ "$p" == "~" ]]; then
+        p="$HOME"
+    elif [[ "$p" == "~/"* ]]; then
+        p="$HOME/${p#~/}"
+    fi
+    if [[ "$p" != /* ]]; then
+        p="$(pwd)/$p"
+    fi
+    printf '%s\n' "${p%/}"
+}
 
 usage() {
     echo -e "${BOLD}zako-shell ♡ Uninstallation Script${RESET}
@@ -42,11 +56,12 @@ ${BOLD}Usage:${RESET}
 ${BOLD}Options:${RESET}
   -y, --yes, --force     Non-interactive mode (proceed without confirmation prompts)
   --all, --purge-all     Full purge: removes services, binary symlink, shell hooks,
-                         runtime logs/PIDs, Ollama models (zako-tease*), and .venv
+                         runtime logs/PIDs, Ollama models (zako-tease*), install dir, and .venv
+  --install-dir=<path>   Also check/remove a custom standalone install directory
   --purge-models         Remove Ollama models (zako-tease*) without prompting
   --keep-models          Preserve Ollama models (do not delete or prompt)
-  --purge-venv           Remove Python voice environment (.venv) without prompting
-  --keep-venv            Preserve Python voice environment (.venv)
+  --purge-venv           Remove Python voice environment (.venv) and downloaded assets without prompting
+  --keep-venv            Preserve Python voice environment (.venv) and downloaded assets
   --dry-run              Show what would be cleaned without modifying anything
   -h, --help             Show this help message
 "
@@ -63,6 +78,17 @@ while [ $# -gt 0 ]; do
             NON_INTERACTIVE=1
             PURGE_MODELS=1
             PURGE_VENV=1
+            ;;
+        --install-dir=*|--prefix=*)
+            EXPLICIT_INSTALL_DIR="${1#*=}"
+            ;;
+        --install-dir|--prefix)
+            shift
+            if [ $# -eq 0 ]; then
+                echo -e "${RED}Missing value for install directory option.${RESET}" >&2
+                exit 1
+            fi
+            EXPLICIT_INSTALL_DIR="$1"
             ;;
         --purge-models)
             PURGE_MODELS=1
@@ -104,21 +130,6 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo ""
 fi
 
-# Confirmation prompt for interactive mode
-if [ "$NON_INTERACTIVE" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
-    echo -e "${MAGENTA}${BOLD}Are you sure you want to uninstall zako-shell and restore your peaceful terminal?${RESET}"
-    read -rp "Uninstall zako-shell? [y/N]: " confirm_choice
-    case "$confirm_choice" in
-        [yY]|[yY][eE][sS])
-            echo ""
-            ;;
-        *)
-            echo -e "${CYAN}Aborted! The abuse continues as scheduled, Zako~♡ (๑˃ᴗ˂)ﻭ${RESET}"
-            exit 0
-            ;;
-    esac
-fi
-
 # Helper functions
 log_step() {
     echo -e "${CYAN}${BOLD}[STEP $1]${RESET} $2"
@@ -137,11 +148,166 @@ log_info() {
 }
 
 # ==============================================================================
+# Installation Auto-Detection
+# ==============================================================================
+SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+SERVICES=("zako-voice.service" "zako-daemon.service")
+BIN_PATHS=(
+    "$HOME/.local/bin/zako.sh"
+    "$HOME/.local/bin/zako"
+    "$HOME/.local/bin/zako-daemon.sh"
+)
+TARGET_SHELL_FILES=(
+    "$HOME/.bashrc"
+    "$HOME/.bash_profile"
+    "$HOME/.zshrc"
+    "${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+)
+
+DETECTED_INSTALL_DIRS=()
+
+add_install_dir() {
+    local candidate="$1"
+    [ -n "$candidate" ] || return 0
+    [ -d "$candidate" ] || return 0
+    local canon
+    canon="$(cd -P "$candidate" 2>/dev/null && pwd)" || return 0
+    local existing
+    for existing in "${DETECTED_INSTALL_DIRS[@]}"; do
+        [ "$existing" = "$canon" ] && return 0
+    done
+    DETECTED_INSTALL_DIRS+=("$canon")
+}
+
+detect_installations() {
+    # 1. Explicit override / env var
+    if [ -n "$EXPLICIT_INSTALL_DIR" ]; then
+        add_install_dir "$(normalize_path "$EXPLICIT_INSTALL_DIR")"
+    fi
+    if [ -n "${ZAKO_INSTALL_DIR:-}" ]; then
+        add_install_dir "$(normalize_path "$ZAKO_INSTALL_DIR")"
+    fi
+
+    # 2. Symlink targets in ~/.local/bin/
+    local bp target_path
+    for bp in "${BIN_PATHS[@]}"; do
+        if [ -L "$bp" ]; then
+            target_path="$(readlink -f "$bp" 2>/dev/null || true)"
+            if [ -n "$target_path" ] && [ -e "$target_path" ]; then
+                add_install_dir "$(dirname "$target_path")"
+            fi
+        fi
+    done
+
+    # 3. Systemd user service paths
+    local s unit_file line extracted
+    for s in "${SERVICES[@]}"; do
+        unit_file="$SYSTEMD_USER_DIR/$s"
+        if [ -f "$unit_file" ]; then
+            while IFS= read -r line; do
+                line="${line//%h/$HOME}"
+                if [[ "$line" =~ WorkingDirectory=(.+) ]]; then
+                    add_install_dir "${BASH_REMATCH[1]}"
+                fi
+                if [[ "$line" =~ ([^[:space:]=]+)/(zako-daemon\.sh|zako-voice-daemon\.py|zako\.sh) ]]; then
+                    extracted="${BASH_REMATCH[1]}"
+                    extracted="${extracted#-}"
+                    add_install_dir "$extracted"
+                fi
+            done < "$unit_file"
+        fi
+    done
+
+    # 4. Standard XDG standalone install dir
+    local xdg_install="${XDG_DATA_HOME:-$HOME/.local/share}/zako-shell"
+    if [ -d "$xdg_install" ]; then
+        if [ -f "$xdg_install/.zako-install-meta" ] || [ -f "$xdg_install/zako.sh" ] || [ -d "$xdg_install/.venv" ] || [ -d "$xdg_install/voices" ]; then
+            add_install_dir "$xdg_install"
+        fi
+    fi
+
+    # 5. Current script dir if it holds local runtime state (.venv or voices/cache)
+    if [ -d "$SCRIPT_DIR/.venv" ] || [ -d "$SCRIPT_DIR/voices/cache" ]; then
+        add_install_dir "$SCRIPT_DIR"
+    fi
+}
+
+print_detection_summary() {
+    echo -e "${CYAN}${BOLD}[DETECT]${RESET} Scanning system for zako-shell installation..."
+
+    local found_anything=0
+    local d
+    for d in "${DETECTED_INSTALL_DIRS[@]}"; do
+        if [ -d "$d/.git" ]; then
+            log_info "Repo / in-place runtime dir: $d"
+        else
+            log_info "Standalone install dir: $d"
+        fi
+        found_anything=1
+    done
+
+    local bp
+    for bp in "${BIN_PATHS[@]}"; do
+        if [ -L "$bp" ] || [ -f "$bp" ]; then
+            log_info "Hook binary/symlink: $bp"
+            found_anything=1
+        fi
+    done
+
+    local s
+    for s in "${SERVICES[@]}"; do
+        if [ -f "$SYSTEMD_USER_DIR/$s" ] || [ -L "$SYSTEMD_USER_DIR/$s" ]; then
+            log_info "Systemd unit: $SYSTEMD_USER_DIR/$s"
+            found_anything=1
+        fi
+    done
+
+    local sf
+    for sf in "${TARGET_SHELL_FILES[@]}"; do
+        if [ -f "$sf" ] && grep -qE "zako\.sh|_ZAKO_RAN|_zako_precmd|zako_hook|__zako_fail|ZAKO_VOICE|ZAKO_MODEL|zako-shell" "$sf" 2>/dev/null; then
+            log_info "Shell hook detected in: $sf"
+            found_anything=1
+        fi
+    done
+
+    if command -v ollama >/dev/null 2>&1; then
+        local models_preview
+        models_preview=$(ollama list 2>/dev/null | awk '{print $1}' | grep -E '^zako-tease(:.*)?$' || true)
+        if [ -n "$models_preview" ]; then
+            log_info "Ollama models: $(echo "$models_preview" | tr '\n' ' ' | sed 's/ $//')"
+            found_anything=1
+        fi
+    fi
+
+    if [ "$found_anything" -eq 0 ]; then
+        log_ok "No existing zako-shell installation detected (checking runtime/tmp leftovers anyway)."
+    fi
+    echo ""
+}
+
+detect_installations
+print_detection_summary
+
+# Confirmation prompt for interactive mode
+if [ "$NON_INTERACTIVE" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
+    echo -e "${MAGENTA}${BOLD}Are you sure you want to uninstall zako-shell and restore your peaceful terminal?${RESET}"
+    read -rp "Uninstall zako-shell? [y/N]: " confirm_choice
+    case "$confirm_choice" in
+        [yY]|[yY][eE][sS])
+            echo ""
+            ;;
+        *)
+            echo -e "${CYAN}Aborted! The abuse continues as scheduled, Zako~♡ (๑˃ᴗ˂)ﻭ${RESET}"
+            exit 0
+            ;;
+    esac
+fi
+
+main() {
+# ==============================================================================
 # STEP 1: Systemd User Services
 # ==============================================================================
 log_step "1/6" "Stopping and removing systemd user services..."
-SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-SERVICES=("zako-voice.service" "zako-daemon.service")
 
 if command -v systemctl >/dev/null 2>&1; then
     for s in "${SERVICES[@]}"; do
@@ -181,14 +347,22 @@ log_ok "Systemd user services check complete."
 echo ""
 log_step "2/6" "Stopping background daemons and cleaning runtime files..."
 
-# Invoke zako-daemon.sh stop if script exists
-if [ -x "$SCRIPT_DIR/zako-daemon.sh" ]; then
-    if [ "$DRY_RUN" -eq 1 ]; then
-        log_info "[Dry-Run] Would invoke $SCRIPT_DIR/zako-daemon.sh stop"
-    else
-        "$SCRIPT_DIR/zako-daemon.sh" stop >/dev/null 2>&1 || true
-        log_ok "Invoked zako-daemon.sh stop"
+# Invoke zako-daemon.sh stop from detected install dirs or repo dir
+daemon_stop_called=0
+for d in "${DETECTED_INSTALL_DIRS[@]}" "$SCRIPT_DIR"; do
+    if [ -x "$d/zako-daemon.sh" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            log_info "[Dry-Run] Would invoke $d/zako-daemon.sh stop"
+        else
+            "$d/zako-daemon.sh" stop >/dev/null 2>&1 || true
+            log_ok "Invoked $d/zako-daemon.sh stop"
+        fi
+        daemon_stop_called=1
+        break
     fi
+done
+if [ "$daemon_stop_called" -eq 0 ]; then
+    log_ok "No zako-daemon.sh found to invoke stop."
 fi
 
 # Clean runtime PIDs / logs
@@ -242,10 +416,6 @@ log_ok "Runtime and daemon processes cleaned."
 # ==============================================================================
 echo ""
 log_step "3/6" "Removing hook binary symlink..."
-BIN_PATHS=(
-    "$HOME/.local/bin/zako.sh"
-    "$HOME/.local/bin/zako"
-)
 
 found_bin=0
 for bp in "${BIN_PATHS[@]}"; do
@@ -269,13 +439,6 @@ fi
 # ==============================================================================
 echo ""
 log_step "4/6" "Cleaning shell configuration hooks..."
-
-TARGET_SHELL_FILES=(
-    "$HOME/.bashrc"
-    "$HOME/.bash_profile"
-    "$HOME/.zshrc"
-    "${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
-)
 
 # Use Python 3 for safe, AST-level/clean regex block removal with automatic timestamped backup
 clean_shell_with_python() {
@@ -303,19 +466,56 @@ modified = (content != orig)
 while i < len(lines):
     line = lines[i]
 
-    # Bash precmd block
+    # Native hook header comment before zako-shell block
+    if re.match(r'^\s*#\s*[-=]*\s*zako-shell\b.*$', line, flags=re.IGNORECASE):
+        window = ''.join(lines[i:i+15])
+        if ('_ZAKO_RAN' in window or 'zako_hook' in window or '_zako_precmd' in window) and 'zako.sh' in window:
+            modified = True
+            i += 1
+            continue
+
+    # Bash precmd / custom zako_hook block
     if '# zako-shell:' in line or '_ZAKO_RAN=0' in line:
         window = ''.join(lines[i:i+15])
-        if '_zako_precmd' in window and 'zako.sh' in window:
+        if ('_zako_precmd' in window or 'zako_hook' in window) and 'zako.sh' in window:
             modified = True
             while i < len(lines):
                 curr = lines[i]
                 i += 1
-                if 'PROMPT_COMMAND=' in curr and '_zako_precmd' in curr:
+                if ('PROMPT_COMMAND=' in curr and '_zako_precmd' in curr) or (
+                    'precmd_user_func=' in curr and 'zako_hook' in curr
+                ):
                     break
-                if curr.strip() == '}' and i < len(lines) and 'PROMPT_COMMAND=' not in lines[i]:
-                    break
+                if curr.strip() == '}' and i < len(lines):
+                    nxt = lines[i]
+                    if 'PROMPT_COMMAND=' not in nxt and 'precmd_user_func=' not in nxt:
+                        break
             continue
+
+    # Standalone zako_hook() function
+    if re.match(r'^\s*(?:function\s+)?zako_hook\s*\(\)', line):
+        window = ''.join(lines[i:i+15])
+        if 'zako.sh' in window:
+            modified = True
+            brace_count = 0
+            started = False
+            while i < len(lines):
+                curr = lines[i]
+                brace_count += curr.count('{') - curr.count('}')
+                if '{' in curr:
+                    started = True
+                i += 1
+                if started and brace_count <= 0:
+                    break
+            if i < len(lines) and 'precmd_user_func=' in lines[i] and 'zako_hook' in lines[i]:
+                i += 1
+            continue
+
+    # Standalone *_precmd_user_func="zako_hook"
+    if re.match(r'^\s*[A-Za-z0-9_]*precmd_user_func=["\']?zako_hook["\']?\s*$', line):
+        modified = True
+        i += 1
+        continue
 
     # Zsh preexec/precmd block
     if 'preexec()' in line and '_ZAKO_LAST_CMD' in line:
@@ -385,7 +585,7 @@ PYEOF
 cleaned_any=0
 for sf in "${TARGET_SHELL_FILES[@]}"; do
     if [ -f "$sf" ]; then
-        if grep -qE "zako\.sh|_ZAKO_RAN|_zako_precmd|__zako_fail|ZAKO_VOICE|ZAKO_MODEL|zako-shell" "$sf" 2>/dev/null; then
+        if grep -qE "zako\.sh|_ZAKO_RAN|_zako_precmd|zako_hook|__zako_fail|ZAKO_VOICE|ZAKO_MODEL|zako-shell" "$sf" 2>/dev/null; then
             res=$(clean_shell_with_python "$sf")
             if [[ "$res" == DRY_RUN:* ]]; then
                 log_info "[Dry-Run] Would remove zako-shell hook block from $sf"
@@ -453,44 +653,88 @@ else
 fi
 
 # ==============================================================================
-# STEP 6: Virtual Environment (.venv) Cleanup
+# STEP 6: Installed Files & Virtual Environment (.venv) Cleanup
 # ==============================================================================
 echo ""
-log_step "6/6" "Checking Python voice virtual environment (.venv)..."
+log_step "6/6" "Cleaning installed files and Python voice virtual environment (.venv)..."
 
-if [ -d "$SCRIPT_DIR/.venv" ]; then
+remove_venv=0
+if [ "$PURGE_VENV" -eq 1 ]; then
+    remove_venv=1
+elif [ "$KEEP_VENV" -eq 1 ]; then
     remove_venv=0
-    if [ "$PURGE_VENV" -eq 1 ]; then
-        remove_venv=1
-    elif [ "$KEEP_VENV" -eq 1 ]; then
-        remove_venv=0
-    elif [ "$NON_INTERACTIVE" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
-        read -rp "  Delete local Python voice environment ($SCRIPT_DIR/.venv)? [y/N]: " venv_choice
+else
+    has_heavy_assets=0
+    for d in "${DETECTED_INSTALL_DIRS[@]}"; do
+        if [ -d "$d/.venv" ] || [ -d "$d/voices" ] || [ -f "$d/rmvpe.pt" ] || [ -d "$d/models" ]; then
+            has_heavy_assets=1
+            break
+        fi
+    done
+    if [ "$has_heavy_assets" -eq 1 ] && [ "$NON_INTERACTIVE" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
+        read -rp "  Delete Python voice environment (.venv) and downloaded voice/model assets? [y/N]: " venv_choice
         case "$venv_choice" in
             [yY]|[yY][eE][sS]) remove_venv=1 ;;
             *) remove_venv=0 ;;
         esac
     fi
+fi
 
-    if [ "$remove_venv" -eq 1 ]; then
-        if [ "$DRY_RUN" -eq 1 ]; then
-            log_info "[Dry-Run] Would delete directory: $SCRIPT_DIR/.venv"
-            if [ -d "$SCRIPT_DIR/voices/cache" ]; then
-                log_info "[Dry-Run] Would delete pre-baked audio cache: $SCRIPT_DIR/voices/cache"
+if [ ${#DETECTED_INSTALL_DIRS[@]} -eq 0 ]; then
+    log_ok "No installed directories or .venv found."
+else
+    for d in "${DETECTED_INSTALL_DIRS[@]}"; do
+        if [ -d "$d/.git" ]; then
+            # Never delete a git repository; only clean .venv and voices/cache when requested
+            if [ -d "$d/.venv" ]; then
+                if [ "$remove_venv" -eq 1 ]; then
+                    if [ "$DRY_RUN" -eq 1 ]; then
+                        log_info "[Dry-Run] Would delete directory: $d/.venv"
+                        if [ -d "$d/voices/cache" ]; then
+                            log_info "[Dry-Run] Would delete pre-baked audio cache: $d/voices/cache"
+                        fi
+                    else
+                        rm -rf "$d/.venv"
+                        log_ok "Deleted $d/.venv"
+                        if [ -d "$d/voices/cache" ]; then
+                            rm -rf "$d/voices/cache"
+                            log_ok "Deleted $d/voices/cache"
+                        fi
+                    fi
+                else
+                    log_info "Retained .venv in git repo $d."
+                fi
+            else
+                log_ok "No .venv found in git repo $d."
             fi
         else
-            rm -rf "$SCRIPT_DIR/.venv"
-            log_ok "Deleted $SCRIPT_DIR/.venv"
-            if [ -d "$SCRIPT_DIR/voices/cache" ]; then
-                rm -rf "$SCRIPT_DIR/voices/cache"
-                log_ok "Deleted $SCRIPT_DIR/voices/cache"
+            # Standalone installation directory: remove installed runtime files, and purge heavy assets if requested
+            if [ "$DRY_RUN" -eq 1 ]; then
+                if [ "$remove_venv" -eq 1 ] || { [ ! -d "$d/.venv" ] && [ ! -d "$d/voices" ] && [ ! -f "$d/rmvpe.pt" ] && [ ! -d "$d/models" ]; }; then
+                    log_info "[Dry-Run] Would remove standalone install directory: $d"
+                else
+                    log_info "[Dry-Run] Would remove installed runtime scripts/configs from $d (retaining .venv/voices/models)"
+                fi
+            else
+                if [ "$remove_venv" -eq 1 ]; then
+                    rm -rf "$d"
+                    log_ok "Removed standalone install directory $d"
+                else
+                    rm -rf \
+                        "$d/zako.sh" "$d/zako-daemon.sh" "$d/zako-voice-daemon.py" \
+                        "$d/zako-voice.py" "$d/uninstall.sh" "$d/zako-dictionary.json" \
+                        "$d/zako-daemon.service" "$d/zako-voice.service" \
+                        "$d/.zako-install-meta" "$d/Modelfiles" "$d/__pycache__"
+                    if [ -z "$(ls -A "$d" 2>/dev/null)" ]; then
+                        rmdir "$d" 2>/dev/null || true
+                        log_ok "Removed standalone install directory $d"
+                    else
+                        log_ok "Removed installed runtime files from $d (retained .venv/voices/models)"
+                    fi
+                fi
             fi
         fi
-    else
-        log_info "Retained .venv."
-    fi
-else
-    log_ok "No local .venv found in $SCRIPT_DIR."
+    done
 fi
 
 # ==============================================================================
@@ -510,3 +754,6 @@ echo -e "  ${BOLD}source ~/.bashrc${RESET}   # (or restart your shell session)"
 echo ""
 echo -e "${MAGENTA}${BOLD}\"Fwahaha~ Enjoy your quiet, boring terminal where nobody laughs at your typos, Zako~♡!\"${RESET}"
 echo ""
+}
+
+main "$@"
